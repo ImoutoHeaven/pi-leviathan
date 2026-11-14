@@ -42,7 +42,7 @@ import {
 import { COT_ACK, beatHistory, transcribeHistory } from "./cot.js";
 import { applies, decode, ENV_NAME, modelKey, publish } from "./channel.js";
 import { forgeHistory } from "./forge.js";
-import { loadScrub, scrubMessages, scrubText, stripWritten } from "./scrub.js";
+import { loadScrub, scrubMessages, scrubText, stripScrub } from "./scrub.js";
 import { cachedFile, loadTurns, toMessages } from "./turns.js";
 import { registerCommands } from "./commands.ts";
 
@@ -407,28 +407,42 @@ function sameMessage(a: any, b: any) {
 }
 
 /**
- * The message with every marker this file writes removed from every string it carries.
+ * The message as it was before this file rewrote it, in every string it carries.
  *
  * Comparing two messages bare is how the guard recognises its own earlier output. Comparing them
  * spelled would tie the test to where the rules happened to cut: a rule whose match spans the join
  * between two pieces rewrites the joined text differently from either piece alone, so no list of
- * "the spellings scrub could have produced" is complete. Removing the markers makes the comparison
+ * "the spellings scrub could have produced" is complete. Undoing the rewrite makes the comparison
  * depend on the words only, which is what both callers actually mean.
+ *
+ * A replacement needs the reverse table the loaded file carries, and it is read at the moment of the
+ * comparison rather than captured once, so a reloaded file is what the next turn compares against.
+ * Without a spec the brackets come off and the replacement words stay.
  */
-function bareMessage(value: any): any {
-	if (typeof value === "string") return stripWritten(value);
-	if (Array.isArray(value)) return value.map(bareMessage);
+function bareMessage(value: any, spec?: any): any {
+	if (typeof value === "string") return stripScrub(value, spec);
+	if (Array.isArray(value)) return value.map((item) => bareMessage(item, spec));
 	if (value && typeof value === "object") {
 		const out: Record<string, any> = {};
-		for (const [key, inner] of Object.entries(value)) out[key] = bareMessage(inner);
+		for (const [key, inner] of Object.entries(value)) out[key] = bareMessage(inner, spec);
 		return out;
 	}
 	return value;
 }
 
-/** Two messages that say the same thing, whatever markers either of them carries. */
-function sameBareText(a: any, b: any) {
-	return a !== undefined && JSON.stringify(bareMessage(a)) === JSON.stringify(bareMessage(b));
+/** Two messages that say the same thing, whatever markers or replacements either of them carries. */
+function sameBareText(a: any, b: any, spec?: any) {
+	return a !== undefined && JSON.stringify(bareMessage(a, spec)) === JSON.stringify(bareMessage(b, spec));
+}
+
+/**
+ * The reverse table of the rule file this session resolved, read fresh so an edited file counts.
+ * The path comes from the decision the guard already built for this turn, because the gate call
+ * arrives after that turn's request was transformed.
+ */
+function scrubReverse(s: State) {
+	const path = s.decision?.scrubSpec;
+	return path ? loadScrub(path).spec?.reverse : undefined;
 }
 
 /**
@@ -845,7 +859,7 @@ export default function leviathan(pi: ExtensionAPI) {
 		parameters: GATE_PARAMETERS as any,
 		prepareArguments: (args: any) => {
 			const input = args && typeof args === "object" ? args : {};
-			const out: any = { fields: normalizeFields(input.fields) };
+			const out: any = { fields: normalizeFields(input.fields, scrubReverse(s)) };
 			if (input.fictional !== undefined) out.fictional = input.fictional;
 			return out;
 		},
@@ -944,14 +958,14 @@ export default function leviathan(pi: ExtensionAPI) {
 					model: ctx?.model?.id,
 					cot: effectiveCot,
 				});
-				// The transcript holds the block as it was last sent, markers and all. Comparing bare text
-				// recognises it whatever the rules did at the cut, so one comparison covers every spelling
-				// the rewrite could have produced.
-				const bare = bareMessage(candidate);
+				// The transcript holds the block as it was last sent, rewritten, possibly with a rule that
+				// replaced a word outright. Undoing the rewrite recognises the block whatever the rules did at
+				// the cut, so one comparison covers every spelling the rewrite could have produced.
+				const bare = bareMessage(candidate, current.scrub);
 				const found =
 					bare.length > 0 &&
 					firstNonSystem + bare.length <= messages.length &&
-					bare.every((item: any, k: number) => sameBareText(messages[firstNonSystem + k], item));
+					bare.every((item: any, k: number) => sameBareText(messages[firstNonSystem + k], item, current.scrub));
 				if (found) {
 					// The block is removed from `work` and re-inserted from `candidate`, so what happens is a
 					// replace: a transcript holding an older spelling of the same words keeps one copy, in the
@@ -1014,9 +1028,9 @@ export default function leviathan(pi: ExtensionAPI) {
 				// A second pass sees the text this slot already wrote. With `scrub` on that text carries
 				// markers, and a rule whose match spans the join between the persona and what follows
 				// rewrites the joined text differently from the persona alone. So the test compares the
-				// words: markers come off both sides first.
-				const said = bareMessage(current.text);
-				const existingBare = bareMessage(existing);
+				// words: the rewrite comes off both sides first.
+				const said = bareMessage(current.text, current.scrub);
+				const existingBare = bareMessage(existing, current.scrub);
 				const aligned =
 					existingBare.startsWith(said) &&
 					(existingBare.length === said.length || /^\s*\n/.test(existingBare.slice(said.length)));

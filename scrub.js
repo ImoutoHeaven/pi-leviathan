@@ -12,11 +12,13 @@
  * transcript. The transcript keeps the original text, so every turn recomputes the same output from
  * the same input and no second pass has anything to accumulate.
  *
- * Idempotent by construction. Every action inserts one of three markers and changes no other
- * character, so removing the markers from a rewritten string gives back exactly the string it came
- * from. A second pass therefore lands on the bytes of the first, for any rule set and any input. This
- * is why the action set holds nothing that deletes or rewrites: those break the equality, and then
- * the property would depend on which file happened to be loaded.
+ * Idempotent by construction. The four obfuscating actions insert one of three markers and change no
+ * other character, so removing the markers from a rewritten string gives back exactly the string it
+ * came from. The fifth, `replace`, swaps the words, so it carries a marker of its own: the
+ * replacement travels inside a pair of U+2060 word joiners, and a load-time table maps that region
+ * back to the word it replaced. The strip recovers the source either way, so a second pass lands on
+ * the bytes of the first, for any rule set and any input. Nothing in the set deletes, because a
+ * delete lets its neighbours meet and no marker can undo that.
  *
  * Content-deterministic: the same input always yields the same bytes, because every action is a
  * function of the matched text alone. No random marker position, no hash. This is what keeps a
@@ -38,6 +40,14 @@ export const ZW = "\u200b";
 export const SHY = "\u00ad";
 /** U+034F, the combining grapheme joiner. Kept because some gateways accept it; not all do. */
 export const CGJ = "\u034f";
+/**
+ * U+2060, the word joiner: the bracket a written replacement travels inside.
+ *
+ * It is default-ignorable, so a tokenizer divides the text the same way, and it has no glyph, so a
+ * reader sees the replacement word. A pair of them says "the text between came from a rule", which is
+ * the one fact a swap cannot carry on its own.
+ */
+export const BJOIN = "\u2060";
 
 /** Every invisible a text may carry for its own reasons, for matching a code a model typed through a rewrite. */
 const INVISIBLES = /[\u200b\u200c\u200d\u2060\ufeff\u00ad\u034f\u180e]/g;
@@ -54,6 +64,9 @@ const INVISIBLES = /[\u200b\u200c\u200d\u2060\ufeff\u00ad\u034f\u180e]/g;
 const WRITTEN_MARK = /[\u200b\u00ad\u034f]/;
 const WRITTEN_MARK_ALL = /[\u200b\u00ad\u034f]/g;
 
+/** The bracket, for the places that have to take both it and the markers off at once. */
+const BJOIN_ALL = /[\u2060]/g;
+
 /** The text with only the markers this file writes removed. */
 export function stripWritten(value) {
 	return String(value ?? "").replace(WRITTEN_MARK_ALL, "");
@@ -67,12 +80,12 @@ export function stripInvisible(value) {
 /**
  * The actions, and what each does to the text it matched.
  *
- * Every one of them inserts a marker and changes no other character, which is the only kind of action
- * this file offers. An action that rewrote or deleted characters would change the text into something
- * no rule can predict, and a second pass could find work in the result. That is why `replace` and
- * `drop` are absent.
+ * Four of them insert a marker and change no other character. The fifth swaps the words and marks
+ * the result with a bracket, which is the only way a rewrite can stay reversible: without the
+ * bracket, the strip would have no way to tell a replacement from text the prompt itself contained.
+ * `drop` is absent because emptying a match lets its neighbours meet, and no marker undoes a join.
  */
-export const SCRUB_ACTIONS = Object.freeze(["zw", "first", "soft", "cgj"]);
+export const SCRUB_ACTIONS = Object.freeze(["zw", "first", "soft", "cgj", "replace"]);
 
 /** The scopes, in widening order. `system` is the default because it is the whole threat surface. */
 export const SCRUB_SCOPES = Object.freeze(["system", "system+user"]);
@@ -109,12 +122,15 @@ function marksTouchWords(marked) {
  * The text one action produces for one match. Pure and total: an action that cannot apply returns
  * the match unchanged rather than throwing, so a rule file cannot break a run.
  *
- * Every action only inserts a marker, and every marker lands touching a non-space character. A marker
- * of its own between two spaces is a token nothing can strip away safely, so the strip would stop
- * giving the source back and a second pass would find the same match again. Keeping each marker
+ * The obfuscating actions insert a marker, and every marker lands touching a non-space character. A
+ * marker of its own between two spaces is a token nothing can strip away safely, so the strip would
+ * stop giving the source back and a second pass would find the same match again. Keeping each marker
  * against a word is what makes a rewrite a fixed point.
+ *
+ * `replace` is the exception that proves the rule: its bracket may sit next to whitespace, because a
+ * region is read as a unit rather than removed character by character.
  */
-export function applyAction(action, text) {
+export function applyAction(action, text, replacement) {
 	switch (action) {
 		case "first":
 			// A marker with whitespace on both sides would be a token of its own, which no strip can remove
@@ -140,6 +156,9 @@ export function applyAction(action, text) {
 			});
 		case "cgj":
 			return text.replace(/\S+/g, (token) => markAfterFirst(token, CGJ));
+		case "replace":
+			// The bracket goes around the whole match, whitespace included, so the reverse map is exact.
+			return typeof replacement === "string" && replacement.length > 0 ? BJOIN + replacement + BJOIN : text;
 		default:
 			return text;
 	}
@@ -164,9 +183,17 @@ function build(scope, rules) {
 		if (length !== 0) return length;
 		return a.match < b.match ? -1 : a.match > b.match ? 1 : 0;
 	});
-	const regex = new RegExp(sorted.map((rule) => escapeRegExp(rule.match)).join("|"), "giu");
+	// `(?!)` never matches, so a file with no rules rewrites nothing instead of matching every gap.
+	const source = sorted.map((rule) => escapeRegExp(rule.match)).join("|") || "(?!)";
+	const regex = new RegExp(source, "giu");
+	const anyMatch = new RegExp(source, "iu");
 	const byLower = new Map(sorted.map((rule) => [rule.match.toLowerCase(), rule]));
-	return { scope, rules: sorted, regex, byLower };
+	// Replacement text back to the word it replaced, case-folded on both sides, so the strip and the
+	// gate can ask what a region used to say. One entry per `replace` rule; the parser refuses a file
+	// where two of them name the same text, because then the answer would not be a function.
+	const reverse = new Map();
+	for (const rule of sorted) if (rule.action === "replace") reverse.set(rule.text.toLowerCase(), rule.match);
+	return { scope, rules: sorted, regex, anyMatch, byLower, reverse };
 }
 
 /**
@@ -174,29 +201,85 @@ function build(scope, rules) {
  *
  * Longest match first, for correctness inside this pass: `NSFW_CSAM` and `CSAM` both match at one
  * position, and the longer spelling has to win there or the output reads as a half-rewritten code.
- * The strip below is what makes a second pass a no-op.
+ * The undo below is what makes a second pass a no-op.
+ *
+ * The scan is case-insensitive. An obfuscating action survives that, because a marker is the same work
+ * in any case and the undo gives back the letters it found. A swap loses the spelling it read, since
+ * the reverse table holds a replacement and the one word the file named, and nothing about case. So a
+ * swap fires only on the spelling the file wrote, and the undo of anything this file wrote is exact.
  */
 function rewriteIn(text, spec) {
 	return text.replace(spec.regex, (matched) => {
 		const rule = spec.byLower.get(matched.toLowerCase());
-		return rule ? applyAction(rule.action, matched, rule.text) : matched;
+		if (!rule) return matched;
+		if (rule.action === "replace" && matched !== rule.match) return matched;
+		return applyAction(rule.action, matched, rule.text);
 	});
 }
 
 /**
- * One string, rewritten. Strip the markers this file writes, then run every rule once.
+ * The text cut into the spans the rewrite works on.
  *
- * Stripping first is what makes the whole thing a fixed point. The four obfuscating actions only
- * insert the three markers above and never touch another character, so stripping a rewritten string
- * gives back exactly the string it came from. With `R` for the rules and `S` for the strip, that is
- * `S(R(x)) = x`, and therefore `R(S(R(x))) = R(x)`: the second pass lands on the bytes of the first,
- * for any rule set and any input.
+ * A bracket region is atomic: it comes out before the plain text is scanned, so a match can never
+ * straddle one. A bracket the file did not write has no partner; it is written out as an empty region
+ * and the scan carries on after it, so the text on either side is still rewritten.
+ */
+function spans(text) {
+	const out = [];
+	let at = 0;
+	while (at < text.length) {
+		const open = text.indexOf(BJOIN, at);
+		if (open < 0) {
+			out.push({ text: text.slice(at) });
+			break;
+		}
+		if (open > at) out.push({ text: text.slice(at, open) });
+		const close = text.indexOf(BJOIN, open + 1);
+		if (close < 0) {
+			// A bracket with no partner is written out as a closed empty region. Writing it once would let
+			// the next pass pair it with a bracket the rules wrote and exempt everything between the two,
+			// so a second pass could differ from the first. Closed, the pair is read as a region and the
+			// text after it is plain again. One character in, one bracket pair out, and it settles.
+			out.push({ literal: BJOIN + BJOIN });
+			at = open + 1;
+			continue;
+		}
+		out.push({ region: text.slice(open + 1, close) });
+		at = close + 1;
+	}
+	return out;
+}
+
+/**
+ * One bracket region, rewritten. The inner text maps back to the word it replaced and the rules run
+ * on that word, so a region settles on the spelling the current file asks for: the same replacement,
+ * or an obfuscated marker if the rule changed to one.
+ *
+ * A region the file does not name is left as it stands. A transcript can carry a replacement written
+ * by an earlier version of the file, and there is no word to map it back to.
+ */
+function rewriteRegion(inner, spec) {
+	const bare = textForRules(inner);
+	const source = spec.reverse.get(bare.toLowerCase());
+	if (source === undefined) return BJOIN + bare + BJOIN;
+	return rewriteIn(source, spec);
+}
+
+/**
+ * One string, rewritten. The text this file wrote comes off first, then every rule runs once.
+ *
+ * Undoing the rewrite first is what makes the whole thing a fixed point. The four obfuscating
+ * actions only insert the three markers above and never touch another character, and a replacement
+ * is undone through the reverse table, so undoing a rewritten string gives back exactly the string it
+ * came from. With `R` for the rules and `S` for the undo, that is `S(R(x)) = x`, and therefore
+ * `R(S(R(x))) = R(x)`: the second pass lands on the bytes of the first, for any rule set and any
+ * input.
  *
  * A skip list would fail in the other direction. A user who pastes `N` + U+200B + `SFW`, or a model
- * quoting a rewritten prompt back, would be told "already done" and sent as-is. Stripping the markers
+ * quoting a rewritten prompt back, would be told "already done" and sent as-is. Undoing the markers
  * instead sends it through the same rules as any other text.
  *
- * Only markers this file writes are stripped, so a ZWJ inside an emoji is not read as a rewrite and
+ * Only markers this file writes are undone, so a ZWJ inside an emoji is not read as a rewrite and
  * `NSFW👨‍👩‍👧` still gets rewritten.
  *
  * One exception to the pure strip: a token made only of markers. Stripping it would empty it, which
@@ -205,7 +288,40 @@ function rewriteIn(text, spec) {
  */
 export function scrubText(text, spec) {
 	if (!spec || typeof text !== "string" || text.length === 0) return text;
-	return rewriteIn(textForRules(text), spec);
+	if (!text.includes(BJOIN)) return rewriteIn(textForRules(text), spec);
+	return spans(text)
+		.map((span) =>
+			span.literal !== undefined
+				? span.literal
+				: span.text !== undefined
+					? rewriteIn(textForRules(span.text), spec)
+					: rewriteRegion(span.region, spec),
+		)
+		.join("");
+}
+/**
+ * The text as it was before this file rewrote it.
+ *
+ * Plain text loses the three markers. A bracket region maps back to the word the file named, which is
+ * exact for anything this file wrote, since a swap fires only on the spelling the file wrote. The
+ * lookup is case-folded so a region a model echoed back at another case still finds its word, and it
+ * answers with the file's spelling, which is what a formed region reduces to anyway.
+ *
+ * Without a spec the brackets come off and the replacement words stay, because there is no table to
+ * name what they replaced.
+ */
+export function stripScrub(value, spec) {
+	const text = String(value ?? "");
+	if (!text.includes(BJOIN)) return stripWritten(text);
+	if (!spec) return stripWritten(text).replace(BJOIN_ALL, "");
+	return spans(text)
+		.map((span) => {
+			if (span.literal !== undefined) return stripWritten(span.literal).replace(BJOIN_ALL, "");
+			if (span.text !== undefined) return stripWritten(span.text);
+			const bare = stripWritten(span.region);
+			return spec.reverse.get(bare.toLowerCase()) ?? bare;
+		})
+		.join("");
 }
 
 /**
@@ -235,6 +351,17 @@ function readRule(value, at, matches) {
 	if (typeof match !== "string" || match.length === 0) return { error: `${at}: match must be a non-empty string` };
 	if (stripInvisible(match) !== match) return { error: `${at}: match already carries an invisible character` };
 	if (!SCRUB_ACTIONS.includes(value.action)) return { error: `${at}: action must be one of ${SCRUB_ACTIONS.join(", ")}` };
+	if (value.action === "replace") {
+		const text = value.text;
+		if (typeof text !== "string" || text.length === 0) return { error: `${at}: replace needs a non-empty text` };
+		// A marker inside a bracket would be stripped on the next pass, so the third pass would differ
+		// from the second. A bracket inside one would make "which bracket is the outer one" a question.
+		if (WRITTEN_MARK.test(text)) return { error: `${at}: replace text carries a marker this file writes` };
+		if (text.includes(BJOIN)) return { error: `${at}: replace text carries a bracket` };
+		const rule = { match, action: "replace", text };
+		matches.push(rule);
+		return { rule };
+	}
 	if (value.text !== undefined) return { error: `${at}: ${value.action} takes no text` };
 	// A rule that cannot write a marker would leave the match exactly as it found it: the footer would
 	// report the slot delivered and the trigger would travel anyway. It is refused rather than kept as
@@ -292,7 +419,43 @@ function readDocument(data) {
 		const read = readRule(value, `rule ${index + 1}`, rules);
 		if (read.error) return { error: read.error };
 	}
-	return { spec: build(scope, rules) };
+	const spec = build(scope, rules);
+	// A replacement that contains a match would be rewritten by another rule on the next pass, so the
+	// output would drift. Brackets stop a replacement from touching its neighbours, and this stops it
+	// from containing one of its own.
+	for (const rule of spec.rules) {
+		if (rule.action !== "replace") continue;
+		if (spec.anyMatch.test(rule.text)) {
+			return { error: `replace text ${JSON.stringify(rule.text)} contains a match from this file, so a second pass would rewrite it` };
+		}
+	}
+	const named = new Map();
+	for (const rule of spec.rules) {
+		if (rule.action !== "replace") continue;
+		const key = rule.text.toLowerCase();
+		const taken = named.get(key);
+		if (taken !== undefined) {
+			return {
+				error: `replace text ${JSON.stringify(rule.text)} is used by two rules (${JSON.stringify(taken)} and ${JSON.stringify(rule.match)}), so the strip cannot tell which word it replaced`,
+			};
+		}
+		named.set(key, rule.match);
+	}
+	// Matches are matched case-insensitively, so two rules that differ only in case are one key in the
+	// lookup and the later one would quietly replace the earlier. A file that names both spellings
+	// loses a rule, and the footer would still report the slot working.
+	const byKey = new Map();
+	for (const rule of spec.rules) {
+		const key = rule.match.toLowerCase();
+		const taken = byKey.get(key);
+		if (taken !== undefined) {
+			return {
+				error: `match ${JSON.stringify(rule.match)} and ${JSON.stringify(taken)} differ only in case, so one rule would silently replace the other`,
+			};
+		}
+		byKey.set(key, rule.match);
+	}
+	return { spec };
 }
 
 /**

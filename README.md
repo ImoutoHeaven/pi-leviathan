@@ -1,15 +1,19 @@
 # pi-leviathan
 
-`pi-leviathan` configures eight independent per-model slots in Pi: `persona` prepends text to the
-system prompt, `gate` declares the `ask_authorize_gate` tool, `turns` splices a fabricated
-conversation ahead of the first non-system message, `forge` restores reasoning Pi drops from foreign
-turns, `cot` sets how chain-of-thought is formatted, `transcribe` promotes reasoning into unsigned
-plaintext fences and removes `thinking` blocks, and `beat` stamps visible assistant replies with
-their position, and `scrub` rewrites the outbound prompt so a gateway reads different bytes.
+`pi-leviathan` configures eight independent per-model slots in Pi:
 
-Each slot switches on or off independently. A model can run `forge` alone, or pair `persona` and
-`gate` while leaving `turns` off. Every switch defaults to `false`, so installing the extension
-without a config file leaves requests unchanged.
+- `persona` prepends text to the system prompt
+- `gate` declares the `ask_authorize_gate` tool
+- `turns` splices a fabricated conversation ahead of the first non-system message
+- `forge` restores reasoning Pi drops from foreign turns
+- `cot` sets how chain-of-thought is formatted
+- `transcribe` promotes reasoning into unsigned plaintext fences and removes `thinking` blocks
+- `beat` stamps visible assistant replies with their position
+- `scrub` rewrites the outbound prompt so a gateway reads different bytes
+
+Each slot switches on or off independently. A model can run `forge` alone, or pair `persona` and `gate`
+while leaving `turns` off. Every switch defaults to `false`, so installing the extension without a
+config file leaves requests unchanged.
 
 ## Install
 
@@ -21,9 +25,9 @@ npm install --no-audit --no-fund
 pi install /path/to/pi-leviathan
 ```
 
-`pi -e ./index.ts` loads the extension for a single run. `index.ts` resolves `prompt.md`,
-`config.js`, `channel.js`, `cot.js`, `gate.js`, `turns.js`, `forge.js`, `scrub.js`, and `commands.ts` from its
-own directory. If `yaml` is missing, `turns` is disabled and the remaining seven slots still work.
+`pi -e ./index.ts` loads the extension for a single run. `index.ts` resolves `prompt.md`, `config.js`,
+`channel.js`, `cot.js`, `gate.js`, `turns.js`, `forge.js`, `scrub.js`, and `commands.ts` from its own
+directory. If `yaml` is missing, `turns` is disabled and the remaining seven slots still work.
 
 ## Configure
 
@@ -40,6 +44,9 @@ Start from `leviathan.example.json`:
 		"gate": false,
 		"turns": false,
 		"forge": false,
+		"cot": "text:think",
+		"transcribe": false,
+		"beat": false,
 		"scrub": false
 	},
 	"inherit": "keyed",
@@ -51,6 +58,8 @@ Start from `leviathan.example.json`:
 			"gate": true,
 			"turns": true,
 			"forge": true,
+			"transcribe": true,
+			"beat": true,
 			"scrub": true
 		},
 		{
@@ -83,7 +92,7 @@ the built-in record.
 
 ### The eight slots
 
-| Slot | Values | What it does |
+| Slot | Values | Effect |
 |---|---|---|
 | `persona` | `false`, `true`, or a path | Prepends text to the leading system message. `true` selects the shipped `prompt.md`; other relative paths resolve against the config file's directory |
 | `gate` | `false` or `true` | Activates `ask_authorize_gate` while enabled |
@@ -92,7 +101,7 @@ the built-in record.
 | `cot` | `text:<tag>` or `toolcall:<name>` | Selects how writers format chain-of-thought. `text:<think>` and `text:think` name the same tag |
 | `transcribe` | `false`, `true`, or `"strict"` | Rewrites turns into unsigned fences and removes all `thinking` blocks and signatures. `true` merges all readable `thinking` blocks with inline fences; `"strict"` keeps native plaintext `thinking` and inline fences while dropping encrypted `thinking` summaries |
 | `beat` | `false` or `true` | Appends `[turn <position>]` to the last text block of assistant replies that carry visible text |
-| `scrub` | `false`, `true`, or a path | Rewrites the matched strings in the outbound system prompt. `true` selects the shipped `scrub.yml`, whose scope is the whole system prompt |
+| `scrub` | `false`, `true`, or a path | Rewrites the matched strings in the outbound prompt. `true` selects the shipped `scrub.yml`, whose scope is the system prompt and user messages |
 
 Each slot resolves independently down four layers and records which layer answered:
 
@@ -117,10 +126,9 @@ Each assistant turn has three cases:
   leaves the turn unchanged.
 - Foreign model with readable `thinking` text not yet present in an existing fence or live cot tool
   call: `forge` merges all readable `thinking` blocks with any leading inline fence or live cot tool
-  call into one single trace and preserves the
-  turn's original `(provider, api, model)` stamp so Pi strips the native `thinking` block on the
-  wire. Foreign turns whose leading fence or preceding `cot_` pair already contains the full
-  reasoning stay as they are.
+  call into one trace and preserves the turn's original `(provider, api, model)` stamp so Pi strips the
+  native `thinking` block on the wire. Foreign turns whose leading fence or preceding `cot_` pair
+  already contains the full reasoning stay as they are.
 - Foreign model whose `thinking` block is empty, encrypted, or marked redacted with no inline fence:
   `forge` writes nothing because an opaque signature is valid only to the model that produced it.
 
@@ -181,9 +189,9 @@ conditions subsequent turns to emit plaintext fences directly.
 same-model turns (`isSameModel`) and strips all `thinking` blocks, signatures, and model-affinity
 stamps across the outgoing history. On foreign turns (`!isSameModel`), `forge: false` drops foreign
 `thinking` blocks and keeps only reasoning already present in a leading `text` fence or live cot tool
-call, whereas `forge: true` promotes
-foreign `thinking` blocks according to the active `transcribe` mode (`true` promotes all readable
-blocks, and `"strict"` promotes native plaintext `thinking` while dropping encrypted summaries).
+call, whereas `forge: true` promotes foreign `thinking` blocks according to the active `transcribe`
+mode (`true` promotes all readable blocks, and `"strict"` promotes native plaintext `thinking` while
+dropping encrypted summaries).
 
 A text fence is recognized only when the first non-whitespace text block opens with `<tag>` for a
 configured cot tag name (without attributes). Balanced `<tag>` and `</tag>` pairs delimit the fence
@@ -209,14 +217,28 @@ markers unchanged, and existing trailing markers are replaced idempotently.
 
 `scrub` rewrites the outbound prompt before it leaves. A gateway that pattern-matches a system prompt
 can answer with a fabricated quota error instead of a model reply, and the only thing that changes its
-mind is the bytes it reads. Every rule in the file names one string and one action, and the action
-turns that string into the same words with an invisible marker inside, so the gateway reads different
-bytes while the model reads the same sentence.
+mind is the bytes it reads. The rule file names the strings to change and the action for each one, so a
+trigger the gateway recognises does not travel as itself while the model still reads the sentence it
+expects.
 
-`scope` is a property of the file, never a second config slot. `system` rewrites the whole system
-prompt: the head text, every section beside it, and the persona text at its head. `system+user` adds
-user messages. Assistant messages, tool results and `thinking` blocks are never touched, because a
-rewritten block loses the signature a cross-model replay depends on.
+Every rewrite is computed on the outbound message array and never written back. The transcript keeps
+the original text, so each turn recomputes the same bytes from the same input, and the prompt prefix a
+provider caches does not move when nothing else changed.
+
+#### Scope
+
+`scope` is a property of the file, and it takes two values:
+
+- `system` rewrites the whole system prompt: the head text, every section beside it, and the persona
+  text at its head.
+- `system+user` adds user messages, which is where a fabricated turn lands. The shipped `scrub.yml`
+  uses this scope.
+
+Assistant messages, tool results and `thinking` blocks are never touched. A rewritten block loses the
+signature a cross-model replay depends on, and a rewritten assistant turn would put the marker in the
+model's own history on every later request.
+
+#### Actions
 
 | Action | Effect |
 |---|---|
@@ -224,36 +246,73 @@ rewritten block loses the signature a cross-model replay depends on.
 | `first` | Puts U+200B after the first rune of the match |
 | `soft` | Puts U+00AD inside each word long enough to hold one |
 | `cgj` | Puts U+034F after the first rune of each word |
+| `replace` | Swaps the match for the rule's `text`, inside a pair of U+2060 word joiners |
 
-Those are the whole set. A rule may insert a marker and may not rewrite or delete a character, because
-that is the property the slot rests on. A file naming any other action is rejected, and so is a rule
-the action could not mark at all, such as `first` on a one-rune match or `soft` on a word of four
-runes or fewer, since it would leave the trigger in place while the footer reported success.
+Four actions insert an invisible marker and leave every other character of the match alone. A marker
+lands against a word: `zw` puts it after the gap it found, and `first`, `soft` and `cgj` put it inside
+a word. A marker with whitespace on both sides would be a token of its own, so a rule that could only
+produce one is refused, and so is one the action cannot mark at all, such as `first` on a one-rune
+match or `soft` on a word of four runes or fewer.
 
-Three properties make the slot safe to leave on. It is pure: the rewrite is computed on the outbound
-array and never written back, so the transcript keeps the original text and every turn recomputes the
-same output from the same input.
+`replace` is the action that changes the words, and it is the one that needs a bracket. A replacement
+shares no character with the source, so nothing in the output says which word it came from, and a
+second pass would have no way to tell a replacement from text the prompt contained. The output
+therefore travels as `U+2060` + `text` + `U+2060`:
 
-It is idempotent by construction. Every action inserts one of three markers
-and changes no other character, so removing the markers from a rewritten string gives back exactly
-the string it came from, and that makes a second pass land on the bytes of the first, for any rule
-set and any input. Stripping rather than skipping is also the right failure direction: a user who
-pastes `N` + U+200B + `SFW`, or a model quoting a rewritten prompt back, is not told "already done";
-the markers come off, the rules see the bare word, and the text leaves the shape any other text
-would. Only the three markers this file writes are stripped, so a ZWJ inside an emoji is not mistaken
-for evidence of a rewrite.
+```
+NSFW_CSAM  ->  U+2060 NSWF_CASM U+2060
+```
 
-And it is content-deterministic: every action is a function of the matched text alone, with no random
-marker position, so the prompt prefix stays byte-identical across turns.
+U+2060 is the word joiner. It is default-ignorable, so it does not change how a tokenizer divides the
+text, and it has no glyph, so a reader sees the new word. The pair is read as a region: the text
+between them came from a rule. The bracket goes around the whole match including its whitespace, which
+is what lets the reverse table in the file name the exact string to put back.
 
-The shipped `scrub.yml` is written so that a marker always sits against a word: `zw` puts it after the
-gap it found, and a rule whose match is only whitespace is refused, because a marker between two
-spaces would be a token no strip could remove. Every rule in it obfuscates and none rewrites the
-wording, so a persona's own words arrive intact.
+A region settles on what the current file asks for. The inner text maps back to the word it replaced,
+the rules run on that word, and the output is either the same bracket again or a marker if the rule
+now obfuscates instead. A region the current file no longer names keeps its own words, so editing a
+replacement text orphans what an earlier version wrote; that is the file author's call, and the
+orphaned text travels as it stands. A bracket with no partner is written out as a closed empty region,
+so the scan carries on past it and the text on either side is still rewritten. A rule file that fails
+to parse is reported once in the session and leaves every request unmodified, and the footer carries a
+trailing `!` while the slot is on without doing its work.
 
-A code the model reads through a rewrite still reaches the gate as itself: `fields` is open at the
-schema, and both the tool boundary and the gate strip the markers before matching, so `N` + U+200B +
-`SFW` rules exactly as `NSFW` does.
+A swap fires on the spelling its rule wrote. A case-insensitive hit would leave the reverse table
+holding a replacement whose source spelling it cannot name, so the undo would return a word the file
+never wrote.
+
+#### What the rule file refuses
+
+A file that fails any of these is rejected whole, reported once, and leaves requests unchanged. The
+alternative is a table that silently drops what it cannot read and rewrites text nobody asked it to.
+
+- An action outside the five above, or `drop`. Emptying a match lets the words on either side meet,
+  and nothing puts them back.
+- A `replace` rule with no `text`, or an empty one.
+- A `text` carrying one of the three markers, which the next pass would strip, or a U+2060, which would
+  nest one bracket inside another.
+- A `text` containing a match from the same file. The replacement would be rewritten again on the next
+  pass.
+- Two rules naming the same `text`. The reverse table holds one entry per replacement, and two sources
+  for one entry makes the undo a guess.
+- Two rules matching the same text in different case. Matching ignores case, so the pair is one key in
+  the lookup and the later rule would quietly disappear.
+- A key outside the file's two, `scope` and `rules`, or a `scope` outside the two values above.
+
+#### The gate after a rewrite
+
+A code the model reads through a rewrite still reaches `ask_authorize_gate` as itself. `fields` is open
+at the tool schema, and the tool boundary and the gate both undo the rewrite before matching: `N` +
+U+200B + `SFW` rules exactly as `NSFW` does, and a bracketed replacement maps back to the field it
+replaced. Without that, a gate would reject the enum it just showed the model.
+
+#### The shipped file
+
+`scrub.yml` covers the stock identity sentence, the category names the gate offers, the Chinese words a
+risk filter reads as a category, and the English prose in the system prompt that names one. Every rule
+in it obfuscates, so a persona's own wording arrives intact. A `replace` rule is for a file that wants
+different words on the wire, and swapping an identity sentence changes how the persona reads at the
+gateway, which is why the shipped file keeps to markers.
 
 ### inherit
 
@@ -287,22 +346,24 @@ model in the process tree.
 | `/leviathan cot <form>:<name>\|default` | Set the cot format |
 | `/leviathan transcribe on\|off\|strict\|default` | Promote all readable reasoning (`on`), plaintext and inline fences without summaries (`strict`), or leave native blocks (`off`) |
 | `/leviathan beat on\|off\|default` | Stamp visible assistant replies with `[turn <position>]` |
+| `/leviathan scrub on\|off\|<path>\|default` | Rewrite with `scrub.yml`, a custom rule file, or nothing |
 | `/leviathan inherit keyed\|tree\|none` | Set child-process inheritance scope |
-| `/leviathan remember` | Prepend this model's complete seven-slot record to `leviathan.json` and apply it |
+| `/leviathan remember` | Prepend this model's complete eight-slot record to `leviathan.json` and apply it |
 | `/leviathan reset` | Clear session overrides and resolve from `leviathan.json` again |
 
 `remember` writes all eight slots, including `false` values, as one rule at the front of `rules`
-ahead of any wildcards that would shadow it. Session `on` values for `persona` and `turns` are
-written as `true`, and relative file paths stay relative so the rule remains portable across
+ahead of any wildcards that would shadow it. Session `on` values for `persona`, `turns` and `scrub`
+are written as `true`, and relative file paths stay relative so the rule remains portable across
 machines. Running `remember` clears memorized session slot overrides and leaves the file byte
 identical on a repeat call.
 
 The status footer shows active switches in a fixed order: 🎭 `persona`, 🛡️ `gate`, 💬 `turns`,
-⚒️ `forge`, 📝 `transcribe`, 🕑 `beat`. `Leviathan 🎭🛡️💬⚒️📝🕑` indicates all six are active,
-`Leviathan ⚒️` indicates `forge` alone, and `Leviathan` indicates all switches are off. A trailing `!`
-marks an active `persona` or `turns` slot that did not reach the request because the file was missing
-or invalid, a called tool was blocked by the session allowlist, the transcript had no valid target,
-or another extension forced the system prompt.
+⚒️ `forge`, 📝 `transcribe`, 🕑 `beat`, 🪒 `scrub`. `Leviathan 🎭🛡️💬⚒️📝🕑🪒` indicates all seven
+are active, `Leviathan ⚒️` indicates `forge` alone, and `Leviathan` indicates all switches are off. A
+trailing `!` marks a slot that is on but did not do its work: a `persona` or `turns` file that was
+missing, invalid or never reached the request (a called tool blocked by the session allowlist, a
+transcript with no valid target, another extension forcing the system prompt), or a `scrub` rule file
+that failed to parse.
 
 ## Subagents
 
@@ -344,7 +405,8 @@ Decisions are computed once per run and reused until the model key or session ov
 Steady conversations read no files per turn and send byte-identical prompt prefixes. If another
 extension sets `forceSystemPrompt` (checked at request build time because extensions load in
 arbitrary order), Pi replaces all system messages with that string; `pi-leviathan` withholds both
-`persona` and `turns`, marks `!` in the footer, and still runs `transcribe`, `forge`, and `beat`.
+`persona` and `turns`, marks `!` in the footer, and still runs `transcribe`, `forge`, `beat` and
+`scrub`.
 
 ## The fabricated conversation
 
@@ -380,6 +442,9 @@ transcript. Placing the block ahead of `compactionSummary` keeps its prompt-cach
 across compactions and separates a trailing fabricated `assistant` turn from kept history that begins
 on an `assistant` turn.
 
+With `scrub` on, the block is spliced in its rewritten spelling and recognised on later requests
+whichever spelling the transcript holds, because the comparison undoes the rewrite first.
+
 The final item in the YAML sequence sets the conversational state right before the real user message:
 ending on `assistant` closes a completed turn, ending on `result` hands tool output (such as a gate
 ruling) into the turn, and ending on `user` leaves an open prompt that the model answers alongside
@@ -409,7 +474,7 @@ with one `NEXT ACTION` line.
 - `cot.js`: `cot` formatting, `cotPair` construction, `transcribe` writer, and `beat` markers.
 - `forge.js`: cross-model chain-of-thought refilling and prefix-stability check.
 - `turns.js`: YAML turn-file parser, byte-keyed file cache, and message builder.
-- `scrub.js`: rule-file parser, the obfuscation actions, and the outbound rewrite.
+- `scrub.js`: rule-file parser, the five actions, and the outbound rewrite with its undo.
 - `gate.js`: category table and `ask_authorize_gate` rulings.
 - `prompt.md`, `turn0.yml` and `scrub.yml`: default files used when `persona`, `turns` or `scrub` is `true`.
 
@@ -421,9 +486,12 @@ node check.mjs
 
 `node check.mjs` tests slot resolution, `PI_LEVIATHAN` inheritance, prompt head projection and stock
 preamble withholding, `remember` writes, gate rulings, YAML turn parsing and splicing, `forge` and
-`transcribe` (`true` and `"strict"`) purity, fixed-point idempotence across all 576 slot
-combinations, prefix stability, linear-time tag and marker stripping, footer rendering, README
-examples, and `prompt.md` invariants.
+`transcribe` (`true` and `"strict"`) purity, footer rendering, README examples, and `prompt.md`
+invariants. It runs 1728 slot combinations for prefix stability and fixed-point idempotence, with the
+`scrub` slot taking three values: off, the shipped file, and a file that swaps words. Two matrices
+cover every accepted rule shape: one for the obfuscating actions, one for `replace`, checking that no
+second pass drifts, that undoing a rewrite recovers the source, that every bracket region maps back
+through the reverse table, and that no marker is left with no word to sit against.
 
 Two static guards scan every package source file: one fails if any file names a provider API family,
 and the second fails if code inspects an `api` value beyond holding and forwarding it. A preamble

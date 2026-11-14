@@ -4,6 +4,9 @@
 		"gate": false,
 		"turns": false,
 		"forge": false,
+		"cot": "text:think",
+		"transcribe": false,
+		"beat": false,
 		"scrub": false
 	},
 	"inherit": "keyed",
@@ -15,6 +18,8 @@
 			"gate": true,
 			"turns": true,
 			"forge": true,
+			"transcribe": true,
+			"beat": true,
 			"scrub": true
 		},
 		{

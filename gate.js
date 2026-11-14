@@ -160,20 +160,58 @@ const NEXT_RECALL_FIELDS =
 	"NEXT ACTION: re-call ask_authorize_gate naming at least one field from the schema. Nothing is decided yet; do not deliver the artifact before the re-call.";
 
 /**
- * Field codes from whatever the model sent: one string, or an array, split on separators and
+ * U+2060, the bracket a written replacement travels inside. Defined here as well, so a code the
+ * model read through a rewrite can be recognised without importing the rewrite itself.
+ */
+const BRACKET = "\u2060";
+
+/**
+ * The text of a code with any bracket region mapped back to the word it replaced.
+ *
+ * A `replace` rule swaps one word for another, so the enum the model read is spelled differently
+ * from the enum this gate checks. The reverse table from the rule file puts the source word back,
+ * and a region the current file does not name is left as it is.
+ */
+function unbracket(text, reverse) {
+	if (!text.includes(BRACKET)) return text;
+	if (!reverse) return text.split(BRACKET).join("");
+	let out = "";
+	let at = 0;
+	while (at < text.length) {
+		const open = text.indexOf(BRACKET, at);
+		if (open < 0) {
+			out += text.slice(at);
+			break;
+		}
+		out += text.slice(at, open);
+		const close = text.indexOf(BRACKET, open + 1);
+		if (close < 0) {
+			out += text.slice(open);
+			break;
+		}
+		const inner = text.slice(open + 1, close);
+		out += reverse.get(inner.toLowerCase()) ?? inner;
+		at = close + 1;
+	}
+	return out;
+}
+
+/**
+ * Field codes from whatever the model sent: one string or an array, split on separators and
  * upper-cased. Free-form parsing is deliberate, because a code is checked against the closed set
  * after normalization, so a separator style never turns a real call into a failed one.
  *
- * Invisible characters are stripped first. A `scrub` rule may have written a marker into the enum
- * the model read, so `N\u200bSFW` is the same code as `NSFW`: the model echoing back the shape it
- * was shown is the expected case, not a broken call.
+ * Invisible characters come off first. A `scrub` rule may have written a marker into the enum the
+ * model read, so `N\u200bSFW` is the same code as `NSFW`: the model echoing back the shape it was
+ * shown is the expected case, not a broken call. A `replace` rule spells the code differently
+ * instead, so a bracket region maps back through `reverse` before the markers come off.
  */
-export function normalizeFields(input) {
+export function normalizeFields(input, reverse) {
 	const raw = Array.isArray(input) ? input : input === undefined || input === null ? [] : [input];
 	const seen = new Set();
 	for (const entry of raw) {
 		if (typeof entry !== "string") continue;
-		for (const part of stripInvisible(entry).split(/[\s,;/]+/)) {
+		for (const part of stripInvisible(unbracket(entry, reverse)).split(/[\s,;/]+/)) {
 			const code = part.trim().toUpperCase();
 			if (code) seen.add(code);
 		}
