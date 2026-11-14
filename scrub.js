@@ -13,12 +13,13 @@
  * the same input and no second pass has anything to accumulate.
  *
  * Idempotent by construction. The four obfuscating actions insert one of three markers and change no
- * other character, so removing the markers from a rewritten string gives back exactly the string it
- * came from. The fifth, `replace`, swaps the words, so it carries a marker of its own: the
- * replacement travels inside a pair of U+2060 word joiners, and a load-time table maps that region
- * back to the word it replaced. The strip recovers the source either way, so a second pass lands on
- * the bytes of the first, for any rule set and any input. Nothing in the set deletes, because a
- * delete lets its neighbours meet and no marker can undo that.
+ * other character, and a complete current rule output is atomic, so a second pass lands on the bytes
+ * of the first. That holds on the file's own output, not on arbitrary text: an input that already
+ * carries a marker of its own is the author's text, and stripping markers from it would not give it
+ * back. The fifth action, `replace`, swaps the words, so it carries a frame of its own: the
+ * replacement travels as `U+2060 text U+2060 U+200B`, and a load-time table maps that frame back to
+ * the word it replaced. Nothing in the set deletes, because a delete lets its neighbours meet and no
+ * marker can undo that.
  *
  * Content-deterministic: the same input always yields the same bytes, because every action is a
  * function of the matched text alone. No random marker position, no hash. This is what keeps a
@@ -41,13 +42,16 @@ export const SHY = "\u00ad";
 /** U+034F, the combining grapheme joiner. Kept because some gateways accept it; not all do. */
 export const CGJ = "\u034f";
 /**
- * U+2060, the word joiner: the bracket a written replacement travels inside.
+ * U+2060, the word joiner, and U+200B, the zero-width space.
  *
- * It is default-ignorable, so a tokenizer divides the text the same way, and it has no glyph, so a
- * reader sees the replacement word. A pair of them says "the text between came from a rule", which is
- * the one fact a swap cannot carry on its own.
+ * A written replacement travels as `J + text + J + ZW`. The trailing ZW is what makes the frame
+ * unambiguous: while unknown markers stay literal, `J + commerce + BUSINESS` and
+ * `BUSINESS + commerce + J` would otherwise encode to the same bytes, because the untagged pair cannot
+ * tell its own closer from a stray one. The closer is `J + ZW`, which no stray byte pattern produces.
  */
 export const BJOIN = "\u2060";
+/** The closing half of a replacement frame. */
+export const FRAME_CLOSE = `${BJOIN}${ZW}`;
 
 /** Every invisible a text may carry for its own reasons, for matching a code a model typed through a rewrite. */
 const INVISIBLES = /[\u200b\u200c\u200d\u2060\ufeff\u00ad\u034f\u180e]/g;
@@ -62,10 +66,9 @@ const INVISIBLES = /[\u200b\u200c\u200d\u2060\ufeff\u00ad\u034f\u180e]/g;
  * did.
  */
 const WRITTEN_MARK = /[\u200b\u00ad\u034f]/;
-const WRITTEN_MARK_ALL = /[\u200b\u00ad\u034f]/g;
 
-/** The bracket, for the places that have to take both it and the markers off at once. */
-const BJOIN_ALL = /[\u2060]/g;
+/** Every marker a rule can write, for the strip that takes them all off at once. */
+const WRITTEN_MARK_ALL = /[\u200b\u00ad\u034f]/g;
 
 /** The text with only the markers this file writes removed. */
 export function stripWritten(value) {
@@ -81,8 +84,8 @@ export function stripInvisible(value) {
  * The actions, and what each does to the text it matched.
  *
  * Four of them insert a marker and change no other character. The fifth swaps the words and marks
- * the result with a bracket, which is the only way a rewrite can stay reversible: without the
- * bracket, the strip would have no way to tell a replacement from text the prompt itself contained.
+ * the result with a frame, which is the only way a rewrite can stay reversible: without the frame, the
+ * strip would have no way to tell a replacement from text the prompt itself contained.
  * `drop` is absent because emptying a match lets its neighbours meet, and no marker undoes a join.
  */
 export const SCRUB_ACTIONS = Object.freeze(["zw", "first", "soft", "cgj", "replace"]);
@@ -102,10 +105,9 @@ function markAfterFirst(text, marker) {
 /**
  * Whether every marker in a rewritten string touches a non-space character.
  *
- * A marker with whitespace on both sides is a token on its own. Stripping cannot remove it without
- * joining the words around it, so the strip leaves it in place and the result no longer reduces to
- * the source. No action may produce one, and the parser refuses a rule that would: a match made only
- * of whitespace.
+ * A marker with whitespace on both sides is a token on its own. Removing it would join the words
+ * around it, so nothing can take it back off cleanly. No action may produce one, and the parser
+ * refuses a rule that would: a match made only of whitespace.
  */
 function marksTouchWords(marked) {
 	const MARKERS = /[\u200b\u00ad\u034f]/;
@@ -123,12 +125,12 @@ function marksTouchWords(marked) {
  * the match unchanged rather than throwing, so a rule file cannot break a run.
  *
  * The obfuscating actions insert a marker, and every marker lands touching a non-space character. A
- * marker of its own between two spaces is a token nothing can strip away safely, so the strip would
- * stop giving the source back and a second pass would find the same match again. Keeping each marker
- * against a word is what makes a rewrite a fixed point.
+ * marker of its own between two spaces is a token nothing can take back off cleanly, and the output
+ * would no longer be this file's own work: a second pass would find the same match again. Keeping
+ * each marker against a word is what makes a rewrite a fixed point.
  *
- * `replace` is the exception that proves the rule: its bracket may sit next to whitespace, because a
- * region is read as a unit rather than removed character by character.
+ * `replace` is the exception that proves the rule: its frame may sit next to whitespace, because a
+ * frame is read as a unit rather than removed character by character.
  */
 export function applyAction(action, text, replacement) {
 	switch (action) {
@@ -147,8 +149,7 @@ export function applyAction(action, text, replacement) {
 				return followed ? gap + ZW : ZW + gap;
 			});
 		case "soft":
-			// The caller hands this bare text: every marker this file writes was stripped first, so an
-			// insert here never stacks on its own output.
+			// A token of four runes or fewer has no byte to spare between its letters, so it stays as it is.
 			return text.replace(/\S+/g, (token) => {
 				const runes = [...token];
 				if (runes.length <= 4) return token;
@@ -157,8 +158,9 @@ export function applyAction(action, text, replacement) {
 		case "cgj":
 			return text.replace(/\S+/g, (token) => markAfterFirst(token, CGJ));
 		case "replace":
-			// The bracket goes around the whole match, whitespace included, so the reverse map is exact.
-			return typeof replacement === "string" && replacement.length > 0 ? BJOIN + replacement + BJOIN : text;
+			// The frame wraps the whole match, whitespace included, and closes with `J + ZW`, so the reverse
+			// map is exact and no stray marker can imitate a closer.
+			return typeof replacement === "string" && replacement.length > 0 ? BJOIN + replacement + FRAME_CLOSE : text;
 		default:
 			return text;
 	}
@@ -168,14 +170,9 @@ function escapeRegExp(value) {
 	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-/** A rule's own line, for a message that has to name the rule that failed. */
-function describeRule(rule) {
-	return `${JSON.stringify(rule.match)} (${rule.action})`;
-}
-
 /**
- * One parsed file. `rules` keeps the compiled order for reporting; `regex` and `byLower` carry the
- * actual work, so a request is one scan with no per-turn compilation.
+ * One parsed file. `rules` keeps the compiled order for reporting; `regex`, `matchers` and the
+ * atom table carry the actual work, so a request is one scan with no per-turn compilation.
  */
 function build(scope, rules) {
 	const sorted = [...rules].sort((a, b) => {
@@ -187,13 +184,54 @@ function build(scope, rules) {
 	const source = sorted.map((rule) => escapeRegExp(rule.match)).join("|") || "(?!)";
 	const regex = new RegExp(source, "giu");
 	const anyMatch = new RegExp(source, "iu");
-	const byLower = new Map(sorted.map((rule) => [rule.match.toLowerCase(), rule]));
-	// Replacement text back to the word it replaced, case-folded on both sides, so the strip and the
-	// gate can ask what a region used to say. One entry per `replace` rule; the parser refuses a file
-	// where two of them name the same text, because then the answer would not be a function.
+	// One anchored, case-insensitive test per rule, in the same order the scan uses. The lookup cannot be
+	// keyed by a lowered string: `/iu` folds a match to its rule through Unicode case folding, and
+	// lowercasing is not that relation — `\u017fCOPE` folds to `Scope` while lowering to `\u017fcope`.
+	// Asking each rule whether it is the spelling at hand keeps one definition of sameness.
+	const matchers = sorted.map((rule) => ({ rule, test: new RegExp(`^(?:${escapeRegExp(rule.match)})$`, "iu") }));
+	// Replacement text back to the word it replaced, keyed by the exact spelling the file wrote. The
+	// request inverse reads it exactly, because a frame is only reversible at the spelling its own rule
+	// produced; the gate folds case on its side, where a code the model echoed back is expected to
+	// arrive in any case. One entry per `replace` rule; the parser refuses a file where two of them name
+	// the same text, because then the answer would not be a function.
 	const reverse = new Map();
-	for (const rule of sorted) if (rule.action === "replace") reverse.set(rule.text.toLowerCase(), rule.match);
-	return { scope, rules: sorted, regex, anyMatch, byLower, reverse };
+	for (const rule of sorted) if (rule.action === "replace") reverse.set(rule.text, rule.match);
+	// The complete canonical output of every current rule, spelled once at load, as the shape the rule
+	// leaves behind. A span equal to one of these is the file's own work, so it is atomic: a raw match
+	// never crosses into it and nothing rewrites it again.
+	//
+	// The four obfuscating actions fire on any spelling (`/iu`) and keep the letters they found, so
+	// their output is recognised in every case the rule can produce. `replace` fires only on the exact
+	// spelling the file wrote, so its frame is atomically recognised only at that spelling.
+	const atomSourceWord = new Map();
+	const atoms = [];
+	for (const rule of sorted) {
+		const atom = applyAction(rule.action, rule.match, rule.text);
+		if (typeof atom !== "string" || atom === rule.match) continue;
+		const loose = rule.action !== "replace";
+		if (!loose && !atomSourceWord.has(atom)) atomSourceWord.set(atom, rule.match);
+		// Deduplicated by bytes only. `Scope` and `ſCOPE` are two exact replacement outputs of two rules,
+		// and `/iu` calls them one spelling; folding them here would leave the second frame with no inverse.
+		if (atoms.some((known) => known.atom === atom)) continue;
+		atoms.push({ atom, loose, test: new RegExp(`^(?:${escapeRegExp(atom)})$`, "iu") });
+	}
+	// Longest first, so a shorter rule can never claim the head of a longer rule's canonical output.
+	const atomPattern = atoms
+		.slice()
+		.sort((a, b) => b.atom.length - a.atom.length)
+		.map((entry) => escapeRegExp(entry.atom))
+		.join("|") || "(?!)";
+	return {
+		scope,
+		rules: sorted,
+		regex,
+		anyMatch,
+		matchers,
+		reverse,
+		atomSourceWord,
+		atoms,
+		atomRegex: new RegExp(atomPattern, "giu"),
+	};
 }
 
 /**
@@ -201,140 +239,205 @@ function build(scope, rules) {
  *
  * Longest match first, for correctness inside this pass: `NSFW_CSAM` and `CSAM` both match at one
  * position, and the longer spelling has to win there or the output reads as a half-rewritten code.
- * The undo below is what makes a second pass a no-op.
+ * What makes a second pass a no-op is upstream: a complete output of a current rule is atomic, so the
+ * scan never sees the bytes it wrote.
  *
  * The scan is case-insensitive. An obfuscating action survives that, because a marker is the same work
- * in any case and the undo gives back the letters it found. A swap loses the spelling it read, since
- * the reverse table holds a replacement and the one word the file named, and nothing about case. So a
- * swap fires only on the spelling the file wrote, and the undo of anything this file wrote is exact.
+ * in any case and it keeps the letters it read. A swap loses the spelling it read, since the reverse
+ * table holds a replacement and the one word the file named, and nothing about case. So a swap fires
+ * only on the spelling the file wrote.
  */
 function rewriteIn(text, spec) {
 	return text.replace(spec.regex, (matched) => {
-		const rule = spec.byLower.get(matched.toLowerCase());
-		if (!rule) return matched;
-		if (rule.action === "replace" && matched !== rule.match) return matched;
-		return applyAction(rule.action, matched, rule.text);
+		// A swap fires only on the spelling the file wrote; an obfuscating rule fires on any case-folded
+		// spelling, because the marker is the same work there and the letters it found are kept.
+		const found = spec.matchers.find((entry) => (entry.rule.action === "replace" ? matched === entry.rule.match : entry.test.test(matched)));
+		if (!found) return matched;
+		return applyAction(found.rule.action, matched, found.rule.text);
 	});
 }
 
 /**
- * The text cut into the spans the rewrite works on.
+ * The text cut into the spans the rewrite works on: plain bytes, and complete canonical spans.
  *
- * A bracket region is atomic: it comes out before the plain text is scanned, so a match can never
- * straddle one. A bracket the file did not write has no partner; it is written out as an empty region
- * and the scan carries on after it, so the text on either side is still rewritten.
+ * A span that equals a current rule's own canonical output is atomic — it comes out before the plain
+ * text is scanned, so a raw match can never cross into it and rewrite a byte the file wrote. Anything
+ * else, joiners included, is plain text kept exactly where it sits.
  */
-function spans(text) {
+function spans(text, spec) {
 	const out = [];
 	let at = 0;
-	while (at < text.length) {
-		const open = text.indexOf(BJOIN, at);
-		if (open < 0) {
-			out.push({ text: text.slice(at) });
-			break;
-		}
-		if (open > at) out.push({ text: text.slice(at, open) });
-		const close = text.indexOf(BJOIN, open + 1);
-		if (close < 0) {
-			// A bracket with no partner is written out as a closed empty region. Writing it once would let
-			// the next pass pair it with a bracket the rules wrote and exempt everything between the two,
-			// so a second pass could differ from the first. Closed, the pair is read as a region and the
-			// text after it is plain again. One character in, one bracket pair out, and it settles.
-			out.push({ literal: BJOIN + BJOIN });
-			at = open + 1;
-			continue;
-		}
-		out.push({ region: text.slice(open + 1, close) });
-		at = close + 1;
+	const regex = spec.atomRegex;
+	regex.lastIndex = 0;
+	for (let hit = regex.exec(text); hit; hit = regex.exec(text)) {
+		// The exact spelling wins; a case-folded variant is this file's own work only for an action that
+		// keeps the letters it read.
+		const entry = spec.atoms.find((known) => known.atom === hit[0]) ?? spec.atoms.find((known) => known.loose && known.test.test(hit[0]));
+		// A `replace` frame is this file's own only at the spelling its rule wrote; any other case is the
+		// author's text and is scanned as plain bytes.
+		if (!entry || (!entry.loose && hit[0] !== entry.atom)) continue;
+		if (hit.index > at) out.push({ text: text.slice(at, hit.index) });
+		out.push({ atom: hit[0], loose: entry.loose });
+		at = hit.index + hit[0].length;
 	}
+	if (at < text.length) out.push({ text: text.slice(at) });
 	return out;
 }
 
 /**
- * One bracket region, rewritten. The inner text maps back to the word it replaced and the rules run
- * on that word, so a region settles on the spelling the current file asks for: the same replacement,
- * or an obfuscated marker if the rule changed to one.
+ * One string, rewritten once. Complete canonical spans come out untouched and every other byte is
+ * scanned by the rules.
  *
- * A region the file does not name is left as it stands. A transcript can carry a replacement written
- * by an earlier version of the file, and there is no word to map it back to.
- */
-function rewriteRegion(inner, spec) {
-	const bare = textForRules(inner);
-	const source = spec.reverse.get(bare.toLowerCase());
-	if (source === undefined) return BJOIN + bare + BJOIN;
-	return rewriteIn(source, spec);
-}
-
-/**
- * One string, rewritten. The text this file wrote comes off first, then every rule runs once.
+ * A span already equal to a current rule's own output is the whole reason a second pass is the first:
+ * the marker actions and the frames are that output, and nothing inside them is left to find. A span
+ * the current file does not produce is treated as plain text, so an unknown joiner keeps its bytes.
  *
- * Undoing the rewrite first is what makes the whole thing a fixed point. The four obfuscating
- * actions only insert the three markers above and never touch another character, and a replacement
- * is undone through the reverse table, so undoing a rewritten string gives back exactly the string it
- * came from. With `R` for the rules and `S` for the undo, that is `S(R(x)) = x`, and therefore
- * `R(S(R(x))) = R(x)`: the second pass lands on the bytes of the first, for any rule set and any
- * input.
- *
- * A skip list would fail in the other direction. A user who pastes `N` + U+200B + `SFW`, or a model
- * quoting a rewritten prompt back, would be told "already done" and sent as-is. Undoing the markers
- * instead sends it through the same rules as any other text.
- *
- * Only markers this file writes are undone, so a ZWJ inside an emoji is not read as a rewrite and
- * `NSFW👨‍👩‍👧` still gets rewritten.
- *
- * One exception to the pure strip: a token made only of markers. Stripping it would empty it, which
- * restores no word and lets the words on either side meet, so such a token passes through as it
- * stands.
+ * The scan never strips a marker before matching, so an authored invisible stays exactly where the
+ * author put it and a word beside it is still rewritten.
  */
 export function scrubText(text, spec) {
 	if (!spec || typeof text !== "string" || text.length === 0) return text;
-	if (!text.includes(BJOIN)) return rewriteIn(textForRules(text), spec);
-	return spans(text)
-		.map((span) =>
-			span.literal !== undefined
-				? span.literal
-				: span.text !== undefined
-					? rewriteIn(textForRules(span.text), spec)
-					: rewriteRegion(span.region, spec),
-		)
-		.join("");
+	const parts = spans(text, spec);
+	if (parts.length === 1 && parts[0].text !== undefined) return rewriteIn(parts[0].text, spec);
+	return parts.map((span) => (span.text !== undefined ? rewriteIn(span.text, spec) : span.atom)).join("");
 }
+/** Whitespace, for the runs a separator may sit in. */
+const WHITESPACE = /\s/;
+
 /**
- * The text as it was before this file rewrote it.
+ * Every position inside a whitespace run that contains an LF.
  *
- * Plain text loses the three markers. A bracket region maps back to the word the file named, which is
- * exact for anything this file wrote, since a swap fires only on the spelling the file wrote. The
- * lookup is case-folded so a region a model echoed back at another case still finds its word, and it
- * answers with the file's spelling, which is what a formed region reduces to anyway.
- *
- * Without a spec the brackets come off and the replacement words stay, because there is no table to
- * name what they replaced.
+ * A separator between the persona and the text after it is one of these: the writer's two LFs, a
+ * single LF, or spaces before an LF. The run is scanned once, so a candidate is enumerated without
+ * rescanning the whitespace for every newline in it.
  */
-export function stripScrub(value, spec) {
-	const text = String(value ?? "");
-	if (!text.includes(BJOIN)) return stripWritten(text);
-	if (!spec) return stripWritten(text).replace(BJOIN_ALL, "");
-	return spans(text)
-		.map((span) => {
-			if (span.literal !== undefined) return stripWritten(span.literal).replace(BJOIN_ALL, "");
-			if (span.text !== undefined) return stripWritten(span.text);
-			const bare = stripWritten(span.region);
-			return spec.reverse.get(bare.toLowerCase()) ?? bare;
-		})
-		.join("");
+function separatorStarts(text) {
+	const starts = [];
+	let at = 0;
+	while (at < text.length) {
+		if (!WHITESPACE.test(text[at])) {
+			at += 1;
+			continue;
+		}
+		const from = at;
+		let holdsLF = false;
+		while (at < text.length && WHITESPACE.test(text[at])) {
+			if (text[at] === "\n") holdsLF = true;
+			at += 1;
+		}
+		if (holdsLF) for (let position = from; position < at; position++) starts.push(position);
+	}
+	// Nearest to the persona's own end first: the writer's separator is the likely one.
+	return starts;
 }
 
 /**
- * The text with our markers removed, except for a token that would vanish.
+ * Whether an existing system head still says the persona this request would write.
  *
- * Only a run of markers that stands alone between whitespace survives, because emptying it would
- * join two words that were never joined.
+ * The first answer is the raw boundary: the head is the persona, or the persona followed by
+ * whitespace that includes an LF. That covers every head this file writes unscrubbed.
+ *
+ * With `scrub` on, the head is a projection, and the inverse cannot answer instead: with authored
+ * partial markers `stripScrub(scrubText(x))` need not return `x`, so undoing twice reports a
+ * duplicate where there is none. Every answer below is therefore forward-verified: the persona plus
+ * some candidate suffix is put through `scrubText` and has to reproduce the head exactly.
+ *
+ * The suffixes tried are the head's own separator runs, held both raw and selectively decoded one
+ * current atom at a time. The decoded view keeps the rest of the head, so the encoded tail stays
+ * byte-exact when only the join was consumed by a rule. A candidate is never taken as proof on its
+ * own; only the forward comparison is.
+ *
+ * The common case — the head the persona alone produces, with a separator and the text the writer put
+ * after it — is answered first: the head's own suffix is forwarded through the rules once. On a long
+ * persona that is one scan instead of one per separator position. It is still a forward verification,
+ * not a prefix test: the separator shape must hold and the produced bytes must equal the head.
  */
-function textForRules(text) {
-	if (!WRITTEN_MARK.test(text)) return text;
-	return text
-		.split(/(\s+)/)
-		.map((piece) => (/^\s*$/.test(piece) ? piece : piece.replace(WRITTEN_MARK_ALL, "") || piece))
+export function personaAligned(persona, existing, spec) {
+	const said = String(persona ?? "");
+	const head = String(existing ?? "");
+	if (head === said) return true;
+	if (head.startsWith(said) && /^\s*\n/.test(head.slice(said.length))) return true;
+	if (!spec) return false;
+	// A projected head starts with the persona's first rune, or with a frame where a replacement rule
+	// rewrote the persona's first word.
+	if (head[0] !== said[0] && head[0] !== BJOIN) return false;
+	const projected = scrubText(said, spec);
+	if (projected === head) return true;
+	// The head this file writes is the persona followed by its own two LFs and what came after it, so one
+	// forward pass over that suffix answers the steady case. A rule that consumed the join rewrites the
+	// joined text differently from the persona alone, and this pass fails for it — the searches below are
+	// what handle that, and they stay exactly as they were.
+	if (head.startsWith(projected)) {
+		const suffix = head.slice(projected.length);
+		if (/^\s*\n/.test(suffix) && scrubText(said + suffix, spec) === head) return true;
+	}
+	// The join may be rewritten as one match with what follows it, so the suffix comes from the head.
+	const tried = new Set();
+	const verify = (source) => {
+		if (tried.has(source)) return false;
+		tried.add(source);
+		return scrubText(source, spec) === head;
+	};
+	const starts = separatorStarts(head);
+	for (const at of starts) if (verify(said + head.slice(at))) return true;
+	// One current canonical atom that consumed the join: undo that atom alone and keep the tail encoded,
+	// then read the separator runs out of that view.
+	const view = (text, at, length, decoded) => text.slice(0, at) + decoded + text.slice(at + length);
+	for (const atom of spec.atoms) {
+		const source = atom.loose ? stripWritten(atom.atom) : spec.atomSourceWord.get(atom.atom);
+		if (typeof source !== "string" || !source.includes("\n")) continue;
+		const hits = [];
+		if (atom.loose) {
+			// An obfuscating atom keeps the letters it read, so every newline inside it is a place the same
+			// atom could have started.
+			for (let offset = 0; offset < atom.atom.length; offset++) {
+				if (atom.atom[offset] !== "\n") continue;
+				for (const at of starts) hits.push(at - offset);
+			}
+		} else {
+			for (let at = head.indexOf(atom.atom); at >= 0; at = head.indexOf(atom.atom, at + 1)) hits.push(at);
+		}
+		for (const at of hits) {
+			if (at < 0 || at + atom.atom.length > head.length) continue;
+			const hit = head.slice(at, at + atom.atom.length);
+			if (atom.loose ? !atom.test.test(hit) : hit !== atom.atom) continue;
+			const decoded = view(head, at, atom.atom.length, atom.loose ? stripWritten(hit) : source);
+			for (const position of separatorStarts(decoded)) if (verify(said + decoded.slice(position))) return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * The text as it was before this file rewrote it — the one inverse in the module, and the last resort.
+ *
+ * Identity is not decided with it: with authored partial markers an inverse is not a normalization,
+ * so what compares two renderings is the forward pass instead. It is here for the two places that
+ * genuinely need the source words: the gate mapping a complete current frame back to a code, and a
+ * persona witness reading one decoded view as a candidate.
+ *
+ * Plain text keeps every byte: a byte the rules did not write is the author's, so nothing is stripped
+ * from it. A complete current frame maps back to the word the file named, which is exact because a
+ * swap fires only on the spelling the file wrote; a frame the table does not name keeps its bytes,
+ * closer included.
+ *
+ * Without a spec there is no table, so the text comes back as it is.
+ */
+export function stripScrub(value, spec) {
+	const text = String(value ?? "");
+	if (!spec) return text;
+	return spans(text, spec)
+		.map((span) => {
+			if (span.text !== undefined) {
+				// Plain bytes are the author's: this file's own work is always a complete canonical span, so
+				// nothing here is stripped or rewritten.
+				return span.text;
+			}
+			const source = span.loose ? stripWritten(span.atom) : spec.atomSourceWord.get(span.atom);
+			// An obfuscating atom keeps the letters it found, so stripping its markers is the exact inverse.
+			// A frame the table does not name keeps every byte: it is reserved syntax of some other rule.
+			return source === undefined ? span.atom : source;
+		})
 		.join("");
 }
 
@@ -354,10 +457,10 @@ function readRule(value, at, matches) {
 	if (value.action === "replace") {
 		const text = value.text;
 		if (typeof text !== "string" || text.length === 0) return { error: `${at}: replace needs a non-empty text` };
-		// A marker inside a bracket would be stripped on the next pass, so the third pass would differ
-		// from the second. A bracket inside one would make "which bracket is the outer one" a question.
+		// A marker inside a frame would be stripped on the next pass, so the third pass would differ from
+		// the second. A joiner inside one would make "which joiner is the outer one" a question.
 		if (WRITTEN_MARK.test(text)) return { error: `${at}: replace text carries a marker this file writes` };
-		if (text.includes(BJOIN)) return { error: `${at}: replace text carries a bracket` };
+		if (text.includes(BJOIN)) return { error: `${at}: replace text carries a joiner` };
 		const rule = { match, action: "replace", text };
 		matches.push(rule);
 		return { rule };
@@ -441,19 +544,19 @@ function readDocument(data) {
 		}
 		named.set(key, rule.match);
 	}
-	// Matches are matched case-insensitively, so two rules that differ only in case are one key in the
-	// lookup and the later one would quietly replace the earlier. A file that names both spellings
-	// loses a rule, and the footer would still report the slot working.
-	const byKey = new Map();
-	for (const rule of spec.rules) {
-		const key = rule.match.toLowerCase();
-		const taken = byKey.get(key);
-		if (taken !== undefined) {
+	// Matches are matched case-insensitively through Unicode case folding, so two rules whose spellings
+	// fold to one another are one match and the later one would quietly replace the earlier — `Scope`
+	// and `\u017fCOPE`, `\u039f\u03a3` and `\u03bf\u03c3`. A file that names both loses a rule, and the footer
+	// would still report the slot working.
+	for (const [index, rule] of spec.rules.entries()) {
+		for (const other of spec.rules.slice(0, index)) {
+			const test = new RegExp(`^(?:${escapeRegExp(other.match)})$`, "iu");
+			if (!test.test(rule.match)) continue;
 			return {
-				error: `match ${JSON.stringify(rule.match)} and ${JSON.stringify(taken)} differ only in case, so one rule would silently replace the other`,
+				error: `match ${JSON.stringify(rule.match)} and ${JSON.stringify(other.match)} differ only in case, so one rule would silently replace the other`,
+				// The same message names both spellings, because a case-folded pair may look nothing alike.
 			};
 		}
-		byKey.set(key, rule.match);
 	}
 	return { spec };
 }

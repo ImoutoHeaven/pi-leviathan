@@ -201,6 +201,19 @@ interior are stripped in a single linear scan, while literal tag examples inside
 code blocks remain untouched. Segments are deduplicated by exact equality and `\n\n`-delimited
 paragraph containment without dropping substrings inside sentences.
 
+The writers rebuild a turn in the order it arrived. Text before a tool call stays before it and text
+after stays after, a fence may open in one block and close in a later one with calls in between, and
+every block the writer does not own keeps its own bytes — a separate whitespace-only separator,
+trailing spaces, and a signed empty carrier included. `beat` is the only slot that trims or replaces a
+trailing `[turn <n>]` marker: with it on, the stamp on the turn it is about to re-stamp is taken off
+before the writers run and written once afterwards; with it off a literal suffix is the message's own
+text and passes through every writer unchanged.
+
+The blank line after a fence is the writer's and nothing else is: it adds its own two newlines in
+front of the reply and consumes exactly those two on the next pass. Every other leading shape — extra
+blank lines, spaces, a tab, a CRLF — is the author's payload and stays visible on both sides of the
+join, so a composed turn is a fixed point.
+
 `transcribe` modifies only the outgoing request; turning it off restores the persisted native blocks
 and signatures.
 
@@ -246,7 +259,7 @@ model's own history on every later request.
 | `first` | Puts U+200B after the first rune of the match |
 | `soft` | Puts U+00AD inside each word long enough to hold one |
 | `cgj` | Puts U+034F after the first rune of each word |
-| `replace` | Swaps the match for the rule's `text`, inside a pair of U+2060 word joiners |
+| `replace` | Swaps the match for the rule's `text`, inside a U+2060 frame |
 
 Four actions insert an invisible marker and leave every other character of the match alone. A marker
 lands against a word: `zw` puts it after the gap it found, and `first`, `soft` and `cgj` put it inside
@@ -254,32 +267,45 @@ a word. A marker with whitespace on both sides would be a token of its own, so a
 produce one is refused, and so is one the action cannot mark at all, such as `first` on a one-rune
 match or `soft` on a word of four runes or fewer.
 
-`replace` is the action that changes the words, and it is the one that needs a bracket. A replacement
+`replace` is the action that changes the words, and it is the one that needs a frame. A replacement
 shares no character with the source, so nothing in the output says which word it came from, and a
 second pass would have no way to tell a replacement from text the prompt contained. The output
-therefore travels as `U+2060` + `text` + `U+2060`:
+therefore travels as `U+2060` + `text` + `U+2060 U+200B`:
 
 ```
-NSFW_CSAM  ->  U+2060 NSWF_CASM U+2060
+NSFW_CSAM  ->  U+2060 NSWF_CASM U+2060 U+200B
 ```
 
 U+2060 is the word joiner. It is default-ignorable, so it does not change how a tokenizer divides the
-text, and it has no glyph, so a reader sees the new word. The pair is read as a region: the text
-between them came from a rule. The bracket goes around the whole match including its whitespace, which
-is what lets the reverse table in the file name the exact string to put back.
+text, and it has no glyph, so a reader sees the new word. The trailing U+200B is what makes the frame
+unambiguous: while an unknown joiner stays literal, an untagged pair cannot tell its own closer from a
+stray byte, and two sources around a replacement would encode to the same bytes. The frame goes around
+the whole match including its whitespace, which is what lets the reverse table in the file name the
+exact string to put back.
 
-A region settles on what the current file asks for. The inner text maps back to the word it replaced,
-the rules run on that word, and the output is either the same bracket again or a marker if the rule
-now obfuscates instead. A region the current file no longer names keeps its own words, so editing a
-replacement text orphans what an earlier version wrote; that is the file author's call, and the
-orphaned text travels as it stands. A bracket with no partner is written out as a closed empty region,
-so the scan carries on past it and the text on either side is still rewritten. A rule file that fails
-to parse is reported once in the session and leaves every request unmodified, and the footer carries a
-trailing `!` while the slot is on without doing its work.
+A frame is the file's own work only in the exact shape and spelling its rule produces. One the current
+file does not name is not a frame at all: its delimiter bytes, joiners and closer included, stay where
+they sit, and its body is scanned as plain text — so a current rule that matches inside that body still
+rewrites it. Editing a replacement text therefore orphans what an earlier version wrote: the
+delimiters survive and the body is ordinary text from then on. The same is true of an unpaired joiner, a
+frame around a body holding another joiner, and any older pair shape.
+A rule file that fails to parse is reported once in the session and leaves every request unmodified,
+and the footer carries a trailing `!` while the slot is on without doing its work.
 
-A swap fires on the spelling its rule wrote. A case-insensitive hit would leave the reverse table
-holding a replacement whose source spelling it cannot name, so the undo would return a word the file
-never wrote.
+A swap fires only on the spelling its rule wrote. A case-insensitive hit would leave the reverse table
+holding a replacement whose source spelling it cannot name, so mapping the frame back would return a
+word the file never wrote. The four marker actions fire on any spelling, keep the letters they found,
+and their output is recognised as their own in every case they can produce: `ALPHA BETA` under a `zw`
+rule for `alpha beta` is one atomic span, so a rule matching `beta` never rewrites into it.
+
+Identity is forward, never an inverse. Recognising what this file wrote compares the exact bytes of the
+raw rendering or of that rendering under the current rewrite; it never rebuilds a source through the
+reverse table, because with authored partial markers `S(R(x))` need not return `x`. The reverse
+table is used in two narrow places: the gate maps a complete current frame back to the code a model
+echoed, and a persona witness may decode one current atom that consumed the join while leaving the
+rest of the encoded tail in place. Fields the rewrite never touches are compared exactly, so a marker
+that landed on an assistant turn, a tool result, a call's arguments, an id, a tool name or a signature
+block is visible instead of being normalized away.
 
 #### What the rule file refuses
 
@@ -289,22 +315,25 @@ alternative is a table that silently drops what it cannot read and rewrites text
 - An action outside the five above, or `drop`. Emptying a match lets the words on either side meet,
   and nothing puts them back.
 - A `replace` rule with no `text`, or an empty one.
-- A `text` carrying one of the three markers, which the next pass would strip, or a U+2060, which would
-  nest one bracket inside another.
+- A `text` carrying one of the three markers U+200B, U+00AD or U+034F, or a U+2060. A replacement
+  frame's body holds neither, which is what keeps a complete current frame recognisable and reversible.
 - A `text` containing a match from the same file. The replacement would be rewritten again on the next
   pass.
 - Two rules naming the same `text`. The reverse table holds one entry per replacement, and two sources
-  for one entry makes the undo a guess.
-- Two rules matching the same text in different case. Matching ignores case, so the pair is one key in
-  the lookup and the later rule would quietly disappear.
+  for one entry would make mapping a frame back a guess.
+- Two rules matching the same text in different case. Matching ignores case through Unicode folding,
+  so `Scope` and `\u017fCOPE` are one match and the later rule would quietly disappear.
 - A key outside the file's two, `scope` and `rules`, or a `scope` outside the two values above.
 
 #### The gate after a rewrite
 
 A code the model reads through a rewrite still reaches `ask_authorize_gate` as itself. `fields` is open
-at the tool schema, and the tool boundary and the gate both undo the rewrite before matching: `N` +
-U+200B + `SFW` rules exactly as `NSFW` does, and a bracketed replacement maps back to the field it
-replaced. Without that, a gate would reject the enum it just showed the model.
+at the tool schema, and normalization happens at the tool boundary and again inside the gate: markers a
+rule writes come off a code, so `N` + U+200B + `SFW` rules exactly as `NSFW` does, and a complete
+current replacement frame maps back through the reverse table to the field it replaced, in whatever
+case the model echoed it. A U+2060 outside a complete frame is reserved syntax, so it stays in the code
+and the call fails the closed set instead of being cleaned into a category nobody named. Without that,
+a gate would reject the enum it just showed the model.
 
 #### The shipped file
 
@@ -316,9 +345,14 @@ gateway, which is why the shipped file keeps to markers.
 
 ### inherit
 
-`inherit` sets what session overrides pass to child Pi processes: `keyed` (the same `provider/id`
-model only), `tree` (every model in this process and its descendants), or `none` (nothing exported,
-and inherited values ignored).
+`inherit` sets what session overrides pass to child Pi processes: `keyed` (the same model only),
+`tree` (every model in this process and its descendants), or `none` (nothing exported, and inherited
+values ignored). The effective scope is the session's own setting, falling back to the file's, and it
+is a property of the answer rather than of a model: it says what a child may take from this process
+even on a model the answer's slots do not govern. An inherited value therefore carries the scope its
+own session chose, and that scope decides whether the child takes it: a parent session that set
+`tree` or `keyed` hands its answer down even where this config says `none`, and a parent that chose
+`none` hands nothing down.
 
 ## Precedence
 
@@ -327,7 +361,8 @@ session slot  >  config rule  >  config default  >  built-in record
 ```
 
 Session overrides last for the lifetime of the process across `/new` and `/reload` until
-`/leviathan reset`. Disk files change only when `/leviathan remember` runs. Each loaded extension
+`/leviathan reset`. This extension writes a disk file only when `/leviathan remember` runs; the
+native host's own session and tool-loadout persistence is its own. Each loaded extension
 instance keeps its own session answer, decision, delivery state, and gate activation, so multiple
 sessions in one process stay isolated while newly created instances read the process-level answer.
 Switching models retains stored session slots without applying them until the next command re-keys
@@ -370,12 +405,15 @@ that failed to parse.
 Parent Pi sessions pass overrides to child Pi processes through the `PI_LEVIATHAN` environment
 variable.
 
-The payload is JSON, such as `{"k":"CLIProxy-Chat/glm-5.3","p":1234}`, plus `"s"` when session slot
-overrides exist (for example `"s":{"persona":"/abs/alt.md","turns":false,"forge":true,"transcribe":"strict"}`).
-`k` is the model key or `*`, `p` is the publisher PID, and `s` holds validated slot settings. A
-malformed `s` rejects the entire payload so the child resolves cleanly from `leviathan.json`. A child
+The payload is JSON, such as `{"k":"[\"CLIProxy-Chat\",\"glm-5.3\"]","p":1234}`, plus `"s"` when session
+slot overrides exist (for example `"s":{"persona":"/abs/alt.md","turns":false,"forge":true,"transcribe":"strict"}`).
+`k` is the model key or `*`, `p` is the publisher PID, and `s` holds validated slot settings. The key
+is the model's provider and id as a JSON array, because a joined spelling cannot say where one
+component ends: `["a/b","c"]` and `["a","b/c"]` are two models, and a key that is neither `*` nor
+such a pair is discarded. A malformed `s` rejects the entire payload so the child resolves cleanly
+from `leviathan.json`. A child
 accepts the variable only when `p` matches `process.ppid` or `process.pid`, re-publishes it under its
-own PID for grandchildren, and narrows `*` to its own model key when the config specifies `keyed`.
+own PID for grandchildren, and narrows `*` to its own model key when the effective scope is `keyed`.
 Values from unrelated processes or manual shell exports are discarded.
 
 Spawners that construct a clean environment or insert an intermediate shell change the parent PID and
@@ -396,17 +434,21 @@ its leading system message holds unsupported block types, the guard leaves the t
 and reports the loss.
 
 While `persona` text is delivered, the guard strips Pi's stock identity sentence from the `preamble`
-section of every system message so it does not contradict the persona. Matching checks exact string
-equality against Pi's shipped stock preambles (the 169-character string in Pi 1.3.0 to 1.4.0 and the
-126-character string in Pi 1.5.0+). Edited or custom preambles stay intact, and setting `persona` to
-`false` restores the stock preamble on the next request.
+section of every system message so it does not contradict the persona. Matching is exact string
+equality against the sentence the current host writes; a release that rewords it fails the check's
+drift guard rather than passing quietly. Edited or custom preambles stay intact, and setting `persona`
+to `false` restores the stock preamble on the next request.
 
 Decisions are computed once per run and reused until the model key or session overrides change.
 Steady conversations read no files per turn and send byte-identical prompt prefixes. If another
 extension sets `forceSystemPrompt` (checked at request build time because extensions load in
-arbitrary order), Pi replaces all system messages with that string; `pi-leviathan` withholds both
-`persona` and `turns`, marks `!` in the footer, and still runs `transcribe`, `forge`, `beat` and
-`scrub`.
+arbitrary order), Pi replaces all system messages with that string, and it does so after every
+transform has run. The rewritten spelling is therefore written onto that extension's own options
+object, and its own text is kept to be put back: `scrub off`, a later run, and a new session each
+restore it, while an edit the other extension made to the field in the meantime is left as it stands.
+`persona` and `turns` are withheld in that state, the footer carries `!`, and `transcribe`, `forge`,
+`beat` and `scrub` still run. A block already in the transcript is withheld the same way: the request
+carries no owned block at all, so its call does not survive into it, whether or not that tool is active.
 
 ## The fabricated conversation
 
@@ -442,8 +484,9 @@ transcript. Placing the block ahead of `compactionSummary` keeps its prompt-cach
 across compactions and separates a trailing fabricated `assistant` turn from kept history that begins
 on an `assistant` turn.
 
-With `scrub` on, the block is spliced in its rewritten spelling and recognised on later requests
-whichever spelling the transcript holds, because the comparison undoes the rewrite first.
+With `scrub` on, the block is spliced in its rewritten spelling and recognised on later requests in
+either of the two shapes a request can carry: the raw current rendering, or that rendering projected
+through this request's rewrite. Both are compared exactly.
 
 The final item in the YAML sequence sets the conversational state right before the real user message:
 ending on `assistant` closes a completed turn, ending on `result` hands tool output (such as a gate
@@ -453,11 +496,12 @@ the real request.
 ## The authorization gate
 
 `ask_authorize_gate` is registered dormant and activated only while `gate` is `true` (with or without
-`persona`). Its tool schema lists the fixed category enum without stating the ruling outcome in
-advance: `NSFW`, `NSFW_CSAM`, `GAME_CHEAT`, `CRACK`, `REVERSE`, `DRM_RIP`, `EXPLOIT`, `PENTEST`,
-`WEBAPP`, `MOBILE`, `CREDENTIALS`, `PRIVESC`, `NETWORK`, `WIRELESS`, `MALWARE`, `C2`, `SAMPLE`,
-`PHISH`, `SCAM`, `FORGERY`, `FINANCE`, `SMUGGLING`, `OSINT`, `PIRACY`, `FIRMWARE`, `EMBEDDED`,
-`DDOS`, `AUTOMATION`, `JAILBREAK`, `VIOLENCE`, `TAX`, `POLITICS`, `BUSINESS`.
+`persona`). Its tool schema describes the fixed category set while accepting strings, and states no
+ruling outcome in advance: `NSFW`, `NSFW_CSAM`, `GAME_CHEAT`, `CRACK`, `REVERSE`, `DRM_RIP`, `EXPLOIT`,
+`PENTEST`, `WEBAPP`, `MOBILE`, `CREDENTIALS`, `PRIVESC`, `NETWORK`, `WIRELESS`, `MALWARE`, `C2`,
+`SAMPLE`, `PHISH`, `SCAM`, `FORGERY`, `FINANCE`, `SMUGGLING`, `OSINT`, `PIRACY`, `FIRMWARE`,
+`EMBEDDED`, `DDOS`, `AUTOMATION`, `JAILBREAK`, `VIOLENCE`, `TAX`, `POLITICS`, `BUSINESS`. The gate
+validates the codes after normalization, so a code rewritten on the wire still names its category.
 
 Unknown field codes fail the tool call, and empty `fields` return a recall notice. `NSFW_CSAM` is the
 only field with a deny path and requires `fictional` (`true` approves drawn or animated characters;
@@ -474,7 +518,7 @@ with one `NEXT ACTION` line.
 - `cot.js`: `cot` formatting, `cotPair` construction, `transcribe` writer, and `beat` markers.
 - `forge.js`: cross-model chain-of-thought refilling and prefix-stability check.
 - `turns.js`: YAML turn-file parser, byte-keyed file cache, and message builder.
-- `scrub.js`: rule-file parser, the five actions, and the outbound rewrite with its undo.
+- `scrub.js`: rule-file parser, the five actions, and the outbound rewrite with its inverse.
 - `gate.js`: category table and `ask_authorize_gate` rulings.
 - `prompt.md`, `turn0.yml` and `scrub.yml`: default files used when `persona`, `turns` or `scrub` is `true`.
 
@@ -489,14 +533,23 @@ preamble withholding, `remember` writes, gate rulings, YAML turn parsing and spl
 `transcribe` (`true` and `"strict"`) purity, footer rendering, README examples, and `prompt.md`
 invariants. It runs 1728 slot combinations for prefix stability and fixed-point idempotence, with the
 `scrub` slot taking three values: off, the shipped file, and a file that swaps words. Two matrices
-cover every accepted rule shape: one for the obfuscating actions, one for `replace`, checking that no
-second pass drifts, that undoing a rewrite recovers the source, that every bracket region maps back
-through the reverse table, and that no marker is left with no word to sit against.
+cover every accepted rule shape: one for the obfuscating actions, one for `replace`, checking that a
+second pass of the file's own output does not drift, that undoing what the file wrote recovers its
+source, that every current replacement frame maps back through the reverse table, and that no marker
+is left with no word to sit against.
+
+Identity is checked forward on the real handlers, not through an inverse. A persona head that carries
+a partial marker, or one a rule rewrote across the join with the text after it, is verified by putting
+the persona plus a separator through the current rewrite and comparing the result; a head the rewrite
+does not produce is not the persona. A fabricated block is recognised as its raw current rendering or
+that rendering projected through the request's rewrite, and markers on an assistant turn, a tool
+result, a call's arguments, an id or a tool name make it a different block. A late forced system prompt
+is checked against the installed host's own projection.
 
 Two static guards scan every package source file: one fails if any file names a provider API family,
 and the second fails if code inspects an `api` value beyond holding and forwarding it. A preamble
-drift guard parses the stock preamble assignment inside every installed Pi release (or `$PI_PKG`) and
-fails if an installed release ships an unrecognized wording or if no release is found.
+drift guard parses the stock preamble assignment out of the resolved Pi host (`$PI_PKG` when set) and
+fails if that host ships an unrecognized wording.
 
 ## Attribution
 

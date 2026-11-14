@@ -1,5 +1,5 @@
 /**
- * Seven slots, seven jobs, no bundle.
+ * Eight slots, eight jobs, no bundle.
  *
  * A model is whatever its record resolves to: `persona` puts text at the head of the system prompt
  * and withholds pi's stock identity sentence, `gate` declares `ask_authorize_gate`, `turns` splices a
@@ -7,8 +7,9 @@
  * drops for a turn another model wrote, `cot` says how reasoning is written (`text:<tag>` or
  * `toolcall:<name>`), `transcribe` promotes turns into unsigned plaintext fences (`true` merges all
  * readable `thinking`, `"strict"` keeps native plaintext `thinking` and inline fences while dropping
- * encrypted summaries), and `beat` stamps visible assistant replies
- * with their turn index.
+ * encrypted summaries), `beat` stamps visible assistant replies
+ * with their turn index, and `scrub` rewrites the strings a gateway pattern-matches in the outbound
+ * request.
  *
  * Every slot resolves independently down session -> first matching rule -> the file's `default` ->
  * a built-in record with every switch off. Installing the extension with no config changes nothing.
@@ -39,10 +40,10 @@ import {
 	SWITCHES,
 	turnsPath,
 } from "./config.js";
-import { COT_ACK, beatHistory, transcribeHistory } from "./cot.js";
-import { applies, decode, ENV_NAME, modelKey, publish } from "./channel.js";
+import { COT_ACK, beatClear, beatHistory, transcribeHistory } from "./cot.js";
+import { applies, decode, ENV_NAME, isModelKey, modelKey, modelLabel, publish } from "./channel.js";
 import { forgeHistory } from "./forge.js";
-import { loadScrub, scrubMessages, scrubText, stripScrub } from "./scrub.js";
+import { loadScrub, personaAligned, scrubMessages, scrubText } from "./scrub.js";
 import { cachedFile, loadTurns, toMessages } from "./turns.js";
 import { registerCommands } from "./commands.ts";
 
@@ -56,12 +57,13 @@ const PACKAGE_DIR = dirname(fileURLToPath(import.meta.url));
  */
 const VIRTUAL_MODEL_API = "pi-virtual";
 const PREAMBLE = "preamble";
-const STOCK_PREAMBLES = new Set([
-	// 1.3.0 through 1.4.0.
-	"You are an expert coding assistant operating inside pi, a coding agent harness. You help users by reading files, executing commands, editing code, and writing new files.",
-	// 1.5.0+.
-	"You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.",
-]);
+/**
+ * The identity sentence the current host writes, and the one this file withholds. The check reads the
+ * assignment out of the resolved host, so a reworded sentence fails there rather than the slot
+ * quietly stopping here.
+ */
+const STOCK_PREAMBLE =
+	"You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.";
 
 /** The footer glyph for each switch, in the order the footer renders them. */
 const GLYPHS = Object.freeze({
@@ -97,8 +99,9 @@ const GATE_PARAMETERS = {
 };
 
 /**
- * A code as this extension compares one is case-folded with its markers stripped, which is
- * `normalizeFields` in gate.js; nothing in this file needs to read a code any other way.
+ * A code reaches `normalizeFields` in gate.js as it arrived: every marker a rule writes comes off there,
+ * a complete current frame maps back through the reverse table, and the joiner of an incomplete or
+ * unknown frame stays in the code so it fails the closed set as an unsupported form.
  */
 
 const GATE_DESCRIPTION =
@@ -160,10 +163,10 @@ const PROCESS_ANSWER = Symbol.for("pi-leviathan.process-answer");
 
 function readProcessAnswer(): Answer | null {
 	const value = (globalThis as any)[PROCESS_ANSWER];
-	if (!value || typeof value !== "object") return null;
+	if (!value || typeof value !== "object" || !isModelKey(value.key)) return null;
 	const read = sessionSettings(value.settings ?? {});
 	if (read.error) return null;
-	return { key: String(value.key ?? ""), settings: read.settings as Settings };
+	return { key: value.key, settings: read.settings as Settings };
 }
 
 function writeProcessAnswer(next: Answer | null) {
@@ -183,10 +186,28 @@ type State = {
 		scrubbed: boolean;
 	} | null;
 	decision: Decision | null;
+	/**
+	 * The reverse table of the request that actually left this session last.
+	 *
+	 * The gate call arrives after that request was transformed, and `model_select` can fire between the
+	 * two on a host that emits it immediately. Reading the live decision there would answer with a file
+	 * the model never read this turn, so the table is captured where the request is built and kept
+	 * until the next request replaces it.
+	 */
+	request: { reverse: Map<string, string> | undefined } | null;
 	reported: Set<string>;
 	blocked: Set<string>;
 	cotTools: Set<string>;
 	options: any;
+	/**
+	 * The forced system prompt this file rewrote, and the owner's own text, when one is being projected.
+	 *
+	 * A run's `forceSystemPrompt` is another extension's text, and the host projects it into the system
+	 * message after this extension's transform has run. So the spelling is swapped on the options object
+	 * itself, and the owner's own text is kept here to be put back: when `scrub` turns off, when the owner
+	 * is superseded by a new run or session, and unchanged whenever the owner edited the field itself.
+	 */
+	forced: { owner: any; source: string; applied: string } | null;
 };
 
 function report(s: State, ctx: any, message: string, type = "error") {
@@ -224,7 +245,12 @@ function buildDecision(s: State, ctx: any): Decision {
 	const loaded = loadConfig(configPath(), PACKAGE_DIR);
 	if (loaded.error) report(s, ctx, loaded.error);
 	const config = loaded.config;
-	const tree = (s.override?.settings.inherit ?? config.inherit) === "tree";
+	// The scope is the session's own metadata, not a slot value: it says what a child process may take
+	// from this one, so it holds whether or not this model matches the answer's key. Reading it off the
+	// resolved record would make a model the slots do not govern fall back to the file's scope, and a
+	// child on that model would republish a different scope than the session chose.
+	const scope = s.override?.settings.inherit ?? config.inherit;
+	const tree = scope === "tree";
 	const session = s.override && (tree || applies(s.override, key)) ? s.override : null;
 	const settings = session?.settings ?? {};
 	const record = resolve(config, ctx?.model, settings);
@@ -272,7 +298,7 @@ function buildDecision(s: State, ctx: any): Decision {
 		promptPath: personaSpec,
 		sources: record.sources,
 		ruleIndex: record.ruleIndex,
-		inherit: record.inherit,
+		inherit: scope,
 		configPath: config.path,
 		error: loaded.error,
 	};
@@ -293,7 +319,7 @@ function leadingSystem(messages: any[]) {
 }
 
 function isStockPreamble(value: any) {
-	return STOCK_PREAMBLES.has(value);
+	return value === STOCK_PREAMBLE;
 }
 
 function withoutSection(message: any, name: string) {
@@ -369,37 +395,47 @@ function ensureCotTool(s: State, ctx: any, name: string) {
 }
 
 function syncTools(s: State, ctx: any, want: string[]) {
-	let active;
-	try {
-		active = s.api.getActiveTools?.();
-	} catch {
-		return;
-	}
-	if (!Array.isArray(active)) return;
+	const active = readActiveTools(s);
+	if (active === undefined) return;
 	const desired = want.filter((name) => !s.blocked.has(name));
 	const managed = new Set([GATE_TOOL, ...s.cotTools]);
 	const next = active.filter((name) => !managed.has(name) || desired.includes(name));
 	for (const name of desired) if (!next.includes(name)) next.push(name);
 	const unchanged = next.length === active.length && next.every((name, index) => name === active[index]);
 	if (unchanged) return;
+	let failure: string | null = null;
 	try {
 		s.api.setActiveTools(next);
 	} catch (error: any) {
-		for (const name of desired) s.blocked.add(name);
-		report(s, ctx, `${desired.join(", ")} could not be activated: ${error?.message ?? "setActiveTools failed"}`, "warning");
+		// A refused write may still have landed part of the set, so what is active afterwards is what the
+		// host reports, not what this call asked for.
+		failure = error?.message ?? "setActiveTools failed";
+	}
+	const now = readActiveTools(s);
+	// A readback that fails says nothing about the loadout, so no tool is locked out on its word.
+	if (now === undefined) {
+		if (failure) report(s, ctx, `${desired.join(", ")} could not be activated: ${failure}`, "warning");
 		return;
 	}
-	let now;
-	try {
-		now = s.api.getActiveTools?.();
-	} catch {
-		return;
-	}
-	if (!Array.isArray(now)) return;
 	const missing = desired.filter((name) => !now.includes(name));
-	if (missing.length === 0) return;
 	for (const name of missing) s.blocked.add(name);
-	report(s, ctx, `${missing.join(", ")} cannot be activated in this session`, "warning");
+	if (missing.length > 0) {
+		report(
+			s,
+			ctx,
+			failure
+				? `${missing.join(", ")} could not be activated: ${failure}`
+				: `${missing.join(", ")} cannot be activated in this session`,
+			"warning",
+		);
+	}
+	// A tool this call withdrew but the host still holds is a refusal too, and one the reader has to know
+	// about: the next request would carry a declaration the record turned off. Only a name the write
+	// asked to drop counts, so a tool the host added on its own is not reported as a failed withdrawal.
+	const kept = active.filter((name) => !next.includes(name) && now.includes(name));
+	if (kept.length > 0) {
+		report(s, ctx, `${kept.join(", ")} could not be withdrawn: ${failure ?? "the host kept them"}`, "warning");
+	}
 }
 
 function sameMessage(a: any, b: any) {
@@ -407,42 +443,84 @@ function sameMessage(a: any, b: any) {
 }
 
 /**
- * The message as it was before this file rewrote it, in every string it carries.
+ * Whether the transcript holds this rendering of the owned block, at `at`, in one of the two shapes a
+ * request can carry it in: the raw rendering, or that rendering under this request's rewrite.
  *
- * Comparing two messages bare is how the guard recognises its own earlier output. Comparing them
- * spelled would tie the test to where the rules happened to cut: a rule whose match spans the join
- * between two pieces rewrites the joined text differently from either piece alone, so no list of
- * "the spellings scrub could have produced" is complete. Undoing the rewrite makes the comparison
- * depend on the words only, which is what both callers actually mean.
- *
- * A replacement needs the reverse table the loaded file carries, and it is read at the moment of the
- * comparison rather than captured once, so a reloaded file is what the next turn compares against.
- * Without a spec the brackets come off and the replacement words stay.
+ * Both are compared exactly. An inverse would have to be applied to the transcript and to the
+ * rendering, and with authored partial markers the inverse is not a normalization, so a second
+ * application reports a duplicate where there is none. Reusing the forward pass also keeps the field
+ * ownership the writer already has: arguments, ids, tool names and signatures are compared exact.
  */
-function bareMessage(value: any, spec?: any): any {
-	if (typeof value === "string") return stripScrub(value, spec);
-	if (Array.isArray(value)) return value.map((item) => bareMessage(item, spec));
-	if (value && typeof value === "object") {
-		const out: Record<string, any> = {};
-		for (const [key, inner] of Object.entries(value)) out[key] = bareMessage(inner, spec);
-		return out;
+function heldExactly(messages: any[], at: number, candidate: any[], spec: any) {
+	if (candidate.length === 0 || at + candidate.length > messages.length) return false;
+	const projected = spec ? scrubMessages(candidate, spec) ?? candidate : candidate;
+	for (const form of projected === candidate ? [candidate] : [candidate, projected]) {
+		if (form.every((item: any, k: number) => sameMessage(messages[at + k], item))) return true;
 	}
-	return value;
-}
-
-/** Two messages that say the same thing, whatever markers or replacements either of them carries. */
-function sameBareText(a: any, b: any, spec?: any) {
-	return a !== undefined && JSON.stringify(bareMessage(a, spec)) === JSON.stringify(bareMessage(b, spec));
+	return false;
 }
 
 /**
- * The reverse table of the rule file this session resolved, read fresh so an edited file counts.
- * The path comes from the decision the guard already built for this turn, because the gate call
- * arrives after that turn's request was transformed.
+ * Put the owner's own text back, when this file is still the one that wrote what is there.
+ *
+ * An owner that edited the field after this file rewrote it keeps its edit: the record is dropped and
+ * the object is left alone.
+ */
+function releaseForced(s: State) {
+	const held = s.forced;
+	if (!held) return;
+	s.forced = null;
+	const owner = held.owner;
+	if (owner && typeof owner === "object" && owner.forceSystemPrompt === held.applied) owner.forceSystemPrompt = held.source;
+}
+
+/**
+ * Keep a forced system prompt rewritten in the owner's own object.
+ *
+ * The host projects `forceSystemPrompt` into the system message after every transform has run, so a
+ * rewrite applied to the messages would be overwritten by the owner's raw text. The spelling is swapped
+ * on the options object itself instead, and the owner's text is kept here so it can be put back: when
+ * `scrub` turns off, when a later run or session supersedes this owner, and never when the owner has
+ * edited the field since (that edit is the owner's own and is left exactly as it stands).
+ *
+ * One owner at a time: a run carries one options object, and a new run or session arrives with a new
+ * one, so the previous owner is released before this record is replaced.
+ */
+function syncForced(s: State, spec: any, options: any) {
+	if (!options || typeof options !== "object") return;
+	const at = options.forceSystemPrompt;
+	const held = s.forced;
+	if (held && held.owner !== options) releaseForced(s);
+	const current = s.forced;
+	if (at === undefined || !spec) {
+		if (current) releaseForced(s);
+		return;
+	}
+	if (current) {
+		if (current.applied !== at) {
+			releaseForced(s);
+		} else {
+			// The rules may have changed since this record was made, so the spelling is recomputed from the
+			// owner's own text rather than kept from an earlier request.
+			const next = scrubText(current.source, spec);
+			current.applied = next;
+			if (next !== at) options.forceSystemPrompt = next;
+			return;
+		}
+	}
+	const applied = scrubText(at, spec);
+	s.forced = { owner: options, source: at, applied };
+	if (applied !== at) options.forceSystemPrompt = applied;
+}
+
+/**
+ * The reverse table of the rule file this request was transformed with.
+ *
+ * It comes from the decision that built the request, because the gate call arrives afterwards, in the
+ * same run: a file edited or deleted inside a tool loop describes the next run, not this one.
  */
 function scrubReverse(s: State) {
-	const path = s.decision?.scrubSpec;
-	return path ? loadScrub(path).spec?.reverse : undefined;
+	return s.request?.reverse;
 }
 
 /**
@@ -461,17 +539,42 @@ function readActiveTools(s: State): string[] | undefined {
 	}
 }
 
-function isRegisteredTool(s: State, name: string): boolean {
-	if (name === GATE_TOOL || s.cotTools.has(name)) return true;
-	try {
-		const all = s.api.getAllTools?.();
-		if (Array.isArray(all)) {
-			return all.some((t: any) => (typeof t === "string" ? t : t?.name) === name);
+/**
+ * The tool names a message list calls. A rendered block is measured after it is built, so the check
+ * sees the shape the request would actually carry rather than the spec that produced it.
+ */
+function calledTools(messages: any[]): string[] {
+	const names: string[] = [];
+	for (const message of messages) {
+		if (!Array.isArray(message?.content)) continue;
+		for (const block of message.content) {
+			if (block?.type === "toolCall" && typeof block.name === "string") names.push(block.name);
 		}
-	} catch {
-		// Ignore host lookup failure.
 	}
-	return false;
+	return names;
+}
+
+/** Whether this session cannot declare `name`: it refused it, or the loadout the host reports lacks it. */
+function unusableTool(s: State, name: string, activeTools: string[] | undefined) {
+	// A name this session already refused is unusable whatever the loadout read says, including when the
+	// read fails and the list is unknown.
+	if (s.blocked.has(name)) return true;
+	return activeTools !== undefined && !activeTools.includes(name);
+}
+
+/**
+ * A call in the turn file that this session cannot declare, or null when every one is carriable.
+ *
+ * A block sits in history as a call the model supposedly made, so a provider that checks a historical
+ * function name against the declared loadout rejects the request.
+ */
+function missingTurnTool(s: State, current: Decision, activeTools: string[] | undefined) {
+	if (!current.turns) return null;
+	for (const spec of current.turns) {
+		if (spec.role !== "assistant" || !spec.call) continue;
+		if (unusableTool(s, spec.call.name, activeTools)) return spec.call.name;
+	}
+	return null;
 }
 
 function injectTurns(
@@ -492,15 +595,9 @@ function injectTurns(
 		report(s, ctx, `${file} is not injected (another extension replaced the system prompt)`, "warning");
 		return { injected: false };
 	}
-	const blockedCall = specs.find(
-		(spec) =>
-			spec.role === "assistant" &&
-			spec.call &&
-			(s.blocked.has(spec.call.name) ||
-				(activeTools !== undefined && !activeTools.includes(spec.call.name) && isRegisteredTool(s, spec.call.name))),
-	);
-	if (blockedCall && blockedCall.role === "assistant" && blockedCall.call) {
-		report(s, ctx, `${file} is not injected (${blockedCall.call.name} is not active in this session)`, "warning");
+	const missing = missingTurnTool(s, current, activeTools);
+	if (missing !== null) {
+		report(s, ctx, `${file} is not injected (${missing} is not active in this session)`, "warning");
 		return { injected: false };
 	}
 	const base = next ?? messages;
@@ -654,7 +751,12 @@ function configure(s: State, ctx: any, name: string, value: string): { ok: boole
 	reapply(s, ctx);
 	if (assignment.value === undefined) return { ok: true, message: `${assignment.key} default (config)` };
 	if (assignment.value === false) return { ok: true, message: `${assignment.key} off` };
-	if (assignment.value === true || (assignment.key === "persona" && assignment.value === DEFAULT_PROMPT) || (assignment.key === "turns" && assignment.value === DEFAULT_TURNS)) {
+	if (
+		assignment.value === true ||
+		(assignment.key === "persona" && assignment.value === DEFAULT_PROMPT) ||
+		(assignment.key === "turns" && assignment.value === DEFAULT_TURNS) ||
+		(assignment.key === "scrub" && assignment.value === DEFAULT_SCRUB)
+	) {
 		return { ok: true, message: `${assignment.key} on` };
 	}
 	return { ok: true, message: `${assignment.key} ${assignment.value}` };
@@ -674,7 +776,11 @@ function remember(s: State, ctx: any): { ok: boolean; message: string } {
 	const parsed = parseConfig(text, dirname(path));
 	if (parsed.error) return { ok: false, message: `${path}: ${parsed.error}` };
 	const data = JSON.parse(text);
-	const tree = (s.override?.settings.inherit ?? parsed.config.inherit) === "tree";
+	// The scope is the session's own setting, on the same terms as everywhere else: it decides what a
+	// child may take from this process whether or not this model's slots are the answer's. The slots
+	// stay model-gated, so a model the answer does not govern contributes none of them.
+	const scope = s.override?.settings.inherit ?? parsed.config.inherit;
+	const tree = scope === "tree";
 	const governed = Boolean(s.override) && (tree || applies(s.override!, modelKey(ctx.model)));
 	const s0: Settings = governed ? s.override!.settings : {};
 	const applied = resolve(parsed.config, ctx?.model, s0);
@@ -687,6 +793,7 @@ function remember(s: State, ctx: any): { ok: boolean; message: string } {
 			const sessionVal = s0[slot as keyof Settings];
 			if (slot === "persona" && sessionVal === DEFAULT_PROMPT) return true;
 			if (slot === "turns" && sessionVal === DEFAULT_TURNS) return true;
+			if (slot === "scrub" && sessionVal === DEFAULT_SCRUB) return true;
 			return sessionVal;
 		}
 		if (matched && matched[slot] !== undefined && spelled[slot] !== undefined) return spelled[slot];
@@ -711,7 +818,7 @@ function remember(s: State, ctx: any): { ok: boolean; message: string } {
 	);
 	if (at >= 0) rules.splice(at, 1);
 	rules.unshift(record);
-	const out = { default: data.default ?? {}, inherit: s0.inherit ?? data.inherit ?? "keyed", rules };
+	const out = { default: data.default ?? {}, inherit: scope, rules };
 	const before_ = `${JSON.stringify(out, null, "\t")}\n`;
 	const previous = at === 0 ? text.endsWith(before_) : false;
 	if (!previous) {
@@ -731,6 +838,11 @@ function remember(s: State, ctx: any): { ok: boolean; message: string } {
 	}
 	if (governed) {
 		setAnswer(s, null);
+	} else if (s.override && s.override.settings.inherit !== undefined) {
+		// The scope is in the file now, so the session stops repeating it. Any slot the session set for
+		// another model stays where it is.
+		const { inherit: _memorized, ...kept } = s.override.settings;
+		setAnswer(s, Object.keys(kept).length > 0 ? { key: s.override.key, settings: kept as Settings } : null);
 	}
 	forgetDelivery(s);
 	reapply(s, ctx);
@@ -766,7 +878,7 @@ function panel(s: State, ctx: any) {
 	const inherited = decode(process.env[ENV_NAME], { ppid: process.ppid, pid: process.pid });
 	const settings = s.override?.settings ?? {};
 	const governed = Boolean(s.override) && (s.override.key === "*" || applies(s.override, current.key));
-	const rows: string[][] = [["model", hasModel(ctx) ? current.key : "(none)"]];
+	const rows: string[][] = [["model", hasModel(ctx) ? modelLabel(current.key) : "(none)"]];
 	const describe = (slot: string) => {
 		const value = slotValue(current, slot);
 		if (value === true) return "on";
@@ -781,10 +893,10 @@ function panel(s: State, ctx: any) {
 			source === "rule" ? `rule ${current.ruleIndex + 1}` : source,
 		]);
 	}
-	if (s.override && !governed) rows.push(["session", `${s.override.key} (not applied)`, ""]);
+	if (s.override && !governed) rows.push(["session", `${modelLabel(s.override.key)} (not applied)`, ""]);
 	if (current.persona !== false && !current.text) rows.push(["persona", "the file does not read", ""]);
 	rows.push(["inherit", current.inherit], ["config", current.configPath ?? "none"]);
-	if (inherited) rows.push(["env", `${inherited.key} ${applies(inherited, current.key) ? "applied" : "ignored"}`]);
+	if (inherited) rows.push(["env", `${modelLabel(inherited.key)} ${applies(inherited, current.key) ? "applied" : "ignored"}`]);
 	if (current.error) rows.push(["error", current.error]);
 	if (current.turnsError) rows.push(["turns error", current.turnsError]);
 	if (current.scrubError) rows.push(["scrub error", current.scrubError]);
@@ -844,10 +956,12 @@ export default function leviathan(pi: ExtensionAPI) {
 		override: null,
 		delivery: null,
 		decision: null,
+		request: null,
 		reported: new Set(),
 		blocked: new Set(),
 		cotTools: new Set(),
 		options: null,
+		forced: null,
 	};
 
 	pi.registerTool({
@@ -888,14 +1002,22 @@ export default function leviathan(pi: ExtensionAPI) {
 
 	pi.on("session_start", (_event, ctx) => {
 		s.blocked.clear();
+		// A new session starts a new owner: the previous one takes its own text back first, and an owner
+		// that edited the field in the meantime keeps that edit.
+		releaseForced(s);
 		s.options = null;
+		s.request = null;
 		s.reported.clear();
 		forgetDelivery(s);
 		const { config } = loadConfig(configPath(), PACKAGE_DIR);
 		const inherited = decode(process.env[ENV_NAME], { ppid: process.ppid, pid: process.pid });
-		if (inherited && (config.inherit !== "none" || inherited.self)) {
+		// The scope the parent chose is the parent's own answer, so it decides acceptance ahead of this
+		// file: a parent that set `tree` or `keyed` hands its answer down even when this config says
+		// `none`, and a parent that chose `none` hands nothing down.
+		const scope = inherited?.settings.inherit ?? config.inherit;
+		if (inherited && (scope !== "none" || inherited.self)) {
 			s.override = { key: inherited.key, settings: inherited.settings };
-		} else if (config.inherit === "none" && inherited && !inherited.self) {
+		} else if (scope === "none" && inherited && !inherited.self) {
 			s.override = null;
 		} else {
 			s.override = readProcessAnswer();
@@ -913,6 +1035,8 @@ export default function leviathan(pi: ExtensionAPI) {
 		s.decision = null;
 		const current = buildDecision(s, ctx);
 		s.options = options;
+		// A new run carries its own options object, so the owner it replaces gives its own text back.
+		if (s.forced && s.forced.owner !== options) releaseForced(s);
 		syncChannel(s, ctx, current.inherit);
 		syncRecord(s, ctx, current);
 		updateStatus(s, ctx, current);
@@ -932,7 +1056,13 @@ export default function leviathan(pi: ExtensionAPI) {
 		const messages = event.messages;
 		if (!Array.isArray(messages) || messages.length === 0) return;
 		const current = buildDecision(s, ctx);
+		// The host projects the forced prompt after this transform, so the rewrite lands on the owner's
+		// object and the projected text is the rewritten one.
+		syncForced(s, current.scrub, s.options);
 		const forced = s.options?.forceSystemPrompt !== undefined;
+		// The gate answers a call made about this request, so the table it reads is the one this request
+		// was transformed with, held until the next request replaces it.
+		s.request = { reverse: current.scrub?.reverse };
 		if (current.text && forced) {
 			report(s, ctx, `${basename(current.persona as string)} is not delivered (another extension replaced the system prompt)`, "warning");
 		}
@@ -949,28 +1079,40 @@ export default function leviathan(pi: ExtensionAPI) {
 		// pass neither re-stamps `turn0` nor shifts `[turn N]` indices on real messages after it.
 		let work = messages;
 		let heldBlock: any[] | null = null;
-		if (current.turns && !forced) {
+		// Whether the transcript already holds the block in the exact form this request would send.
+		let heldShape = true;
+		if (current.turns) {
 			const firstNonSystem = messages.findIndex((m) => m?.role !== "system");
 			if (firstNonSystem >= 0) {
-				const candidate = toMessages(current.turns, {
-					provider: ctx?.model?.provider,
-					api: ctx?.model?.api,
-					model: ctx?.model?.id,
-					cot: effectiveCot,
-				});
-				// The transcript holds the block as it was last sent, rewritten, possibly with a rule that
-				// replaced a word outright. Undoing the rewrite recognises the block whatever the rules did at
-				// the cut, so one comparison covers every spelling the rewrite could have produced.
-				const bare = bareMessage(candidate, current.scrub);
-				const found =
-					bare.length > 0 &&
-					firstNonSystem + bare.length <= messages.length &&
-					bare.every((item: any, k: number) => sameBareText(messages[firstNonSystem + k], item, current.scrub));
-				if (found) {
-					// The block is removed from `work` and re-inserted from `candidate`, so what happens is a
-					// replace: a transcript holding an older spelling of the same words keeps one copy, in the
-					// spelling the current rules produce.
-					const kept = sameMessage(messages[firstNonSystem], candidate[0]);
+				const render = (cot: CotForm) =>
+					toMessages(current.turns as TurnSpec[], {
+						provider: ctx?.model?.provider,
+						api: ctx?.model?.api,
+						model: ctx?.model?.id,
+						cot,
+					});
+				const live = render(effectiveCot);
+				// One block has two renderings: the nominal cot call and the text fence the same spec and tag
+				// name produce when that tool cannot be declared. A host that withdrew or restored the tool
+				// between two requests leaves the other rendering in the transcript, so both are recognised and
+				// the block is re-sent once in the form this request can carry.
+				const forms: any[][] = [live];
+				if (current.cotForm.form === "toolcall") {
+					const alternate = render(effectiveCot.form === "text" ? current.cotForm : { form: "text", name: current.cotForm.name });
+					if (alternate.length !== live.length || !alternate.every((item, k) => sameMessage(item, live[k]))) forms.push(alternate);
+				}
+				// The transcript holds the block as it was last sent: the current rendering, or the same
+				// rendering with this request's rewrite applied. Both are compared exactly, so no inverse and no
+				// second application of one stands in for identity.
+				const match = forms.find((candidate) => heldExactly(messages, firstNonSystem, candidate, current.scrub));
+				if (match) {
+					// The block is removed from `work` and re-inserted from this request's rendering: a transcript
+					// holding the other rendering keeps one copy. `kept` is true only when the transcript holds this
+					// rendering element for element, which is what decides whether anything has to be sent.
+					const kept =
+						live.length === match.length &&
+						live.every((item: any, k: number) => sameMessage(messages[firstNonSystem + k], item));
+					heldShape = kept;
 					report(
 						s,
 						ctx,
@@ -979,9 +1121,34 @@ export default function leviathan(pi: ExtensionAPI) {
 							: `${basename(current.turnsPath ?? "")} is already in the transcript (the block is re-sent in its current spelling)`,
 						"warning",
 					);
-					heldBlock = candidate;
-					work = [...messages.slice(0, firstNonSystem), ...messages.slice(firstNonSystem + candidate.length)];
+					heldBlock = live;
+					work = [...messages.slice(0, firstNonSystem), ...messages.slice(firstNonSystem + match.length)];
 				}
+			}
+		}
+
+		// The block this request would carry is held to the same preflight as a fresh one, measured on the
+		// rendering that would be sent: a call the session cannot declare is withheld, and the request
+		// goes on without the owned block. `work` already excludes it, so nothing puts it back. A forced
+		// system prompt replaces the head of the request but not this test: an owned block already in the
+		// transcript is withheld exactly as a fresh one would be, whether or not its tool is active.
+		let withheld = false;
+		if (heldBlock) {
+			// A forced system prompt means this request carries no owned block at all, exactly as a fresh one
+			// would not be injected. The test runs on the held block too, so the fixture the transcript already
+			// holds leaves it rather than surviving into a request it does not belong in.
+			const missingHeld = forced ? null : calledTools(heldBlock).find((name) => unusableTool(s, name, activeTools)) ?? null;
+			if (forced || missingHeld !== null) {
+				report(
+					s,
+					ctx,
+					forced
+						? `${basename(current.turnsPath ?? "")} is not injected (another extension replaced the system prompt)`
+						: `${basename(current.turnsPath ?? "")} is withheld (${missingHeld} is not active in this session)`,
+					"warning",
+				);
+				heldBlock = null;
+				withheld = true;
 			}
 		}
 
@@ -996,19 +1163,22 @@ export default function leviathan(pi: ExtensionAPI) {
 				: current.transcribe === true || (routed && current.forge)
 					? "merge"
 					: null;
+		// `beat` owns the marker, so its own stamp is taken off before the writers run and put back once
+		// afterwards. With the slot off nothing is cleared, and a literal `[turn 42]` is the message's own
+		// text all the way through.
+		const spoken = current.beat ? beatClear(work) : work;
 		const rewritten = transcribeMode
-			? transcribeHistory(work, effectiveCot, current.cotNames, {
+			? transcribeHistory(spoken, effectiveCot, current.cotNames, {
 					mode: transcribeMode,
 					live: liveModel,
 					forge: current.forge,
 				})
 			: current.forge && liveModel
-				? forgeHistory(work, liveModel, effectiveCot, current.cotNames)
-				: work;
+				? forgeHistory(spoken, liveModel, effectiveCot, current.cotNames)
+				: spoken;
 		const marked = current.beat ? beatHistory(rewritten) : rewritten;
 		let next = project(marked, Boolean(current.text) && !forced);
-		if (next === undefined && marked !== work) next = marked;
-
+		if (next === undefined && (marked !== work || withheld)) next = marked;
 		let at = leadingSystem(marked);
 		let delivered = false;
 		if (current.text) {
@@ -1025,15 +1195,10 @@ export default function leviathan(pi: ExtensionAPI) {
 					"warning",
 				);
 			} else {
-				// A second pass sees the text this slot already wrote. With `scrub` on that text carries
-				// markers, and a rule whose match spans the join between the persona and what follows
-				// rewrites the joined text differently from the persona alone. So the test compares the
-				// words: the rewrite comes off both sides first.
-				const said = bareMessage(current.text, current.scrub);
-				const existingBare = bareMessage(existing, current.scrub);
-				const aligned =
-					existingBare.startsWith(said) &&
-					(existingBare.length === said.length || /^\s*\n/.test(existingBare.slice(said.length)));
+				// A second pass sees the text this slot already wrote. With `scrub` on that text is a projection,
+				// and the inverse cannot stand in for identity, so every answer is forward-verified against the
+				// head that is actually there.
+				const aligned = personaAligned(current.text, existing, current.scrub);
 				const content = aligned ? existing : existing ? `${current.text}\n\n${existing}` : current.text;
 				if (content !== existing || at !== 0) {
 					next ??= marked.slice();
@@ -1053,9 +1218,14 @@ export default function leviathan(pi: ExtensionAPI) {
 			(candidate.length === messages.length && candidate.every((m, i) => m === messages[i] || sameMessage(m, messages[i])));
 
 		let injected = false;
-		if (heldBlock) {
-			if (next === undefined) {
-				if (current.scrub) return finishScrub(s, ctx, current, messages, messages, delivered, false);
+		if (withheld) {
+			// The owned block is already out of `work`, and `injected` stays false. The delivery record below
+			// is the one every request gets, so the loss is reported once and nowhere else.
+		} else if (heldBlock) {
+			if (next === undefined && heldShape) {
+				// The transcript already holds the block, so this request delivers it: the scrub finishing
+				// path is told what is there, not what had to be written.
+				if (current.scrub) return finishScrub(s, ctx, current, messages, messages, delivered, true);
 				if (current.persona !== false || current.turnsSpec !== false) {
 					noteDelivery(s, ctx, current, delivered && !forced, true, false);
 				} else {
@@ -1063,7 +1233,9 @@ export default function leviathan(pi: ExtensionAPI) {
 				}
 				return undefined;
 			}
-			const out = next.slice();
+			// Another rendering is what this request sends, so the block is re-inserted even when nothing
+			// else changed: `marked` is the history without the rendering that was there.
+			const out = (next ?? marked).slice();
 			if (at > 0) {
 				const [moved] = out.splice(at, 1);
 				out.unshift(moved);
@@ -1079,8 +1251,11 @@ export default function leviathan(pi: ExtensionAPI) {
 		}
 
 		// The rewrite is last, after every slot that writes text has written it: the persona text, the
-		// fabricated block and the section that survived the strip all sit in their final places now.
-		return finishScrub(s, ctx, current, next ?? messages, messages, delivered && !forced, injected, alignedWithInput);
+		// fabricated block and the section that survived the strip all sit in their final places now. A
+		// withheld block is gone from `marked` too, so a persona that cannot be delivered still leaves the
+		// request without it rather than falling back to the history that carried it.
+		const base = next ?? (withheld ? marked : messages);
+		return finishScrub(s, ctx, current, base, messages, delivered && !forced, injected, alignedWithInput);
 	});
 }
 

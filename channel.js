@@ -17,9 +17,54 @@ import { sessionSettings } from "./config.js";
 
 export const ENV_NAME = "PI_LEVIATHAN";
 
-/** `provider/id`, the key a rule matches and a value is published under. */
+/**
+ * The key a value is published under: the model's provider and id as one JSON array.
+ *
+ * A joined string cannot say where one component ends, and both components are free text: `a/b` + `c`
+ * and `a` + `b/c` would spell one key, and a value written for one model would govern the other.
+ * JSON quotes both components, so the pair is what the key says.
+ */
 export function modelKey(model) {
-	return `${model?.provider ?? ""}/${model?.id ?? ""}`;
+	return JSON.stringify([model?.provider ?? "", model?.id ?? ""]);
+}
+
+/** The key as a reader sees it: `provider/id`, or `*`. A value that names no model is shown as it
+ * stands, with no attempt to read a provider and an id out of it. */
+export function modelLabel(key) {
+	if (key === "*") return key;
+	const pair = tuple(key);
+	return pair ? `${pair[0]}/${pair[1]}` : String(key ?? "");
+}
+
+/**
+ * Whether a value is a key this file could have written: the tree scope, or a provider and an id.
+ *
+ * Every way a key arrives — the payload, the process answer — passes through here, so a spelling this
+ * file never wrote names no model instead of being read as one.
+ */
+export function isModelKey(value) {
+	return value === "*" || tuple(value) !== null;
+}
+
+/**
+ * The pair a key spells, or null when it is not a key this file writes.
+ *
+ * The spelling is checked, not only the shape: a pair is accepted when `JSON.stringify` of it gives
+ * back the bytes exactly. A key arrives from another process or from a cached answer, and string
+ * comparison is what decides whether a value governs a model, so a second spelling of one pair would
+ * be a second key. Anything else — another spacing, an escape, `*` — names no model.
+ */
+function tuple(key) {
+	if (typeof key !== "string" || key === "*") return null;
+	let pair;
+	try {
+		pair = JSON.parse(key);
+	} catch {
+		return null;
+	}
+	if (!Array.isArray(pair) || pair.length !== 2) return null;
+	if (!pair.every((part) => typeof part === "string")) return null;
+	return JSON.stringify(pair) === key ? pair : null;
 }
 
 /** The payload for `value`, or null when the process holds no decision. An empty settings object
@@ -48,7 +93,7 @@ export function decode(raw, { ppid, pid }) {
 		return null;
 	}
 	if (!data || typeof data !== "object") return null;
-	if (typeof data.k !== "string" || !data.k) return null;
+	if (!isModelKey(data.k)) return null;
 	if (data.p !== ppid && data.p !== pid) return null;
 	const read = sessionSettings(data.s === undefined ? {} : data.s);
 	if (read.error) return null;

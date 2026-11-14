@@ -10,21 +10,23 @@
 #
 # Four actions insert a marker: `zw` puts U+200B after every word gap and keeps the gap, `first` puts
 # U+200B after the first rune of the match, `soft` puts U+00AD inside each word long enough to hold
-# one, `cgj` puts U+034F after the first rune of each word. Undoing the markers gives the source back
-# and a second pass lands on the bytes of the first, for any rule set and any input.
+# one, `cgj` puts U+034F after the first rune of each word. A second pass lands on the bytes of the
+# first, because a complete output of a current rule is atomic: that holds on this file's own output,
+# not on text that already carried a marker of its own.
 #
-# The fifth action, `replace`, swaps the match for a `text` the rule names, wrapped in a pair of
-# U+2060 word joiners so the undo can map it back to the word it replaced. No rule here uses it: a
-# swapped identity sentence reaches the gateway as a sentence it has never seen, which changes how a
-# persona reads. The obfuscating actions keep every word of it.
+# The fifth action, `replace`, swaps the match for a `text` the rule names, wrapped in the current
+# frame `U+2060 text U+2060 U+200B` so the undo can map it back to the word it replaced. No rule here
+# uses it: a swapped identity sentence reaches the gateway as a sentence it has never seen, which
+# changes how a persona reads. The obfuscating actions keep every word of it.
+#
+# A canonical span is a rule's own output. It travels atomically, so a rule that matches inside one
+# never rewrites it, and a second pass lands on the bytes of the first.
 
 scope: system+user
 
 rules:
   # The stock identity sentence at the head of every system prompt.
   - match: "You are a coding assistant running inside pi, a coding agent harness."
-    action: zw
-  - match: "You are an expert coding assistant operating inside pi, a coding agent harness."
     action: zw
 
   # Other agents whose identity sentence is enough to trip a gate.

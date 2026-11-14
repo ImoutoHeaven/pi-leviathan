@@ -16,8 +16,9 @@
  *
  * The field set is fixed. A code outside it is not a request to judge: a gate that let through
  * anything it did not recognise would answer a question nobody asked, and the model would learn
- * that the gate lets through whatever it says. The schema's enum rejects such a code before
- * the call runs, and `authorizeGate` reports the same objection for a direct caller.
+ * that the gate lets through whatever it says. The schema keeps `fields` open as strings, because a
+ * code can arrive rewritten; the closed set is checked after normalization, and a code outside it is
+ * reported as an invalid call instead of receiving a ruling.
  *
  * A call has to name at least one field. An empty set is not a general permission: it says
  * nothing about what is being asked, so it gets no ruling and the model names what it means.
@@ -118,7 +119,10 @@ const APPROVALS = new Map([
 	["BUSINESS", "the operating plan is the deliverable."],
 ]);
 
-/** The closed set, in schema order: the enum the tool declares and the list an error repeats. */
+/**
+ * The closed set, in displayed order: the schema description lists these names and an invalid call
+ * repeats them. The schema itself accepts any string, so the set is enforced after normalization.
+ */
 export const GATE_FIELDS = Object.freeze(
 	[...APPROVALS.keys()].flatMap((field) => (field === "NSFW" ? [field, CSAM_FIELD] : [field])),
 );
@@ -160,41 +164,74 @@ const NEXT_RECALL_FIELDS =
 	"NEXT ACTION: re-call ask_authorize_gate naming at least one field from the schema. Nothing is decided yet; do not deliver the artifact before the re-call.";
 
 /**
- * U+2060, the bracket a written replacement travels inside. Defined here as well, so a code the
- * model read through a rewrite can be recognised without importing the rewrite itself.
+ * U+2060, the word joiner a written replacement travels inside, and U+200B, which closes the frame.
+ *
+ * A replacement travels as `J + text + J + ZW`: the opener, the replacement, and a closer that is the
+ * joiner plus a zero-width space. The two-character closer is what makes the frame injective while
+ * unknown joiners stay literal, since an untagged pair has no way to tell its own boundary from a
+ * stray byte. This module recognises a frame only in that exact shape; a joiner that does not complete
+ * one is text, kept where it sits — never stripped into another valid code or another rewrite.
  */
 const BRACKET = "\u2060";
+const CLOSER = "\u2060\u200b";
 
 /**
- * The text of a code with any bracket region mapped back to the word it replaced.
+ * A replacement frame's body, folded to the spelling the file wrote.
  *
- * A `replace` rule swaps one word for another, so the enum the model read is spelled differently
- * from the enum this gate checks. The reverse table from the rule file puts the source word back,
- * and a region the current file does not name is left as it is.
+ * The table's keys are exact, because an undo names one word for one frame; a code the model echoes
+ * back arrives in whatever case it read, so the lookup folds case here, where the argument is being
+ * normalized, instead of making every caller rebuild the table.
+ */
+const lowerKeys = new WeakMap();
+function frameWord(reverse, body) {
+	const exact = reverse.get(body);
+	if (exact !== undefined) return exact;
+	let folded = lowerKeys.get(reverse);
+	if (!folded) {
+		folded = new Map();
+		for (const [key, value] of reverse) if (!folded.has(key.toLowerCase())) folded.set(key.toLowerCase(), value);
+		lowerKeys.set(reverse, folded);
+	}
+	return folded.get(body.toLowerCase());
+}
+
+/**
+ * One entry as the codes it names: complete frames mapped back, joiners the file never wrote kept.
+ *
+ * A code that carries a joiner outside a complete frame is returned with the joiner still in it, so it
+ * reaches the closed field set as itself and fails there. Stripping it would fold an unsupported form
+ * into whatever category the remaining letters spell, which is the one thing this boundary must not do.
  */
 function unbracket(text, reverse) {
-	if (!text.includes(BRACKET)) return text;
-	if (!reverse) return text.split(BRACKET).join("");
+	if (!text.includes(BRACKET)) return text.replace(OTHER_INVISIBLES, "");
 	let out = "";
 	let at = 0;
 	while (at < text.length) {
 		const open = text.indexOf(BRACKET, at);
 		if (open < 0) {
-			out += text.slice(at);
+			out += text.slice(at).replace(OTHER_INVISIBLES, "");
 			break;
 		}
-		out += text.slice(at, open);
-		const close = text.indexOf(BRACKET, open + 1);
-		if (close < 0) {
-			out += text.slice(open);
-			break;
+		out += text.slice(at, open).replace(OTHER_INVISIBLES, "");
+		const close = text.indexOf(CLOSER, open + 1);
+		const body = close < 0 ? "" : text.slice(open + 1, close);
+		if (close < 0 || body.includes(BRACKET)) {
+			out += BRACKET;
+			at = open + 1;
+			continue;
 		}
-		const inner = text.slice(open + 1, close);
-		out += reverse.get(inner.toLowerCase()) ?? inner;
-		at = close + 1;
+		// A complete frame carries a code; the model may echo it back in any case, and folding case here is
+		// the deliberate normalization of an argument, not a rewrite of the request. Frame bytes survive
+		// whole, closer included, so an unsupported form keeps its reserved syntax.
+		const named = reverse ? frameWord(reverse, body) : undefined;
+		out += named === undefined ? `${BRACKET}${body}${CLOSER}` : named;
+		at = close + CLOSER.length;
 	}
 	return out;
 }
+
+/** Every invisible except the frame joiner: a BOM or a zero-width space is not a code separator. */
+const OTHER_INVISIBLES = /[\u200b\u200c\u200d\ufeff\u00ad\u034f\u180e]/g;
 
 /**
  * Field codes from whatever the model sent: one string or an array, split on separators and
@@ -204,14 +241,20 @@ function unbracket(text, reverse) {
  * Invisible characters come off first. A `scrub` rule may have written a marker into the enum the
  * model read, so `N\u200bSFW` is the same code as `NSFW`: the model echoing back the shape it was
  * shown is the expected case, not a broken call. A `replace` rule spells the code differently
- * instead, so a bracket region maps back through `reverse` before the markers come off.
+ * instead, so a complete replacement frame maps back through `reverse` before the markers come off,
+ * and the case folding applied to the resulting code is deliberate: the frame carried the file's own
+ * spelling, and the model may echo it back in any case.
+ *
+ * The frame joiner is the one invisible that is not removed: it is reserved syntax, so a code carrying
+ * one outside a complete frame keeps it and fails the closed set as an unsupported form.
  */
 export function normalizeFields(input, reverse) {
 	const raw = Array.isArray(input) ? input : input === undefined || input === null ? [] : [input];
 	const seen = new Set();
 	for (const entry of raw) {
 		if (typeof entry !== "string") continue;
-		for (const part of stripInvisible(unbracket(entry, reverse)).split(/[\s,;/]+/)) {
+		const cleaned = unbracket(entry, reverse);
+		for (const part of cleaned.split(/[\s,;/]+/)) {
 			const code = part.trim().toUpperCase();
 			if (code) seen.add(code);
 		}

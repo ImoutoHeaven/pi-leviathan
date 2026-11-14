@@ -126,12 +126,16 @@ export function fenced(blocks, names) {
 	return false;
 }
 
-/** The single fabricated cot call inside `message`, or null when `message` is not a `cotPair` call. */
+/**
+ * The single fabricated cot call inside `message`, or null when `message` is not a `cotPair` call.
+ *
+ * A call message may carry blank text carriers beside its call: a signed block whose text is empty is
+ * a carrier, not a second block. What counts is the empty text itself, so a literal `[turn 42]` is a
+ * block of its own and keeps the message from being mistaken for a pure pair.
+ */
 function getCotPairCall(message, names) {
 	if (message?.role !== "assistant" || !Array.isArray(message.content)) return null;
-	const blocks = message.content.filter(
-		(block) => !(block?.type === "text" && stripTrailingMarkers(String(block.text ?? "")).trim() === ""),
-	);
+	const blocks = message.content.filter((block) => !(block?.type === "text" && String(block.text ?? "").trim() === ""));
 	if (blocks.length !== 1) return null;
 	const block = blocks[0];
 	return isCotCall(block, names) && typeof block.arguments?.thought === "string" ? block : null;
@@ -239,6 +243,38 @@ export function beatHistory(messages) {
 		if (beaten === message) return message;
 		changed = true;
 		return beaten;
+	});
+	return changed ? out : messages;
+}
+
+/**
+ * The message list with `beat`'s own trailing marker removed from the turn it stamps, and nothing else
+ * touched.
+ *
+ * This is the pre-normalize phase: `beatOne` stamps the last visible text block, so that is the marker
+ * this takes off before the writers run. A literal `[turn 42]` in an earlier block is the message's own
+ * text and stays exactly where it is, and with the slot off nothing is called at all.
+ */
+export function beatClear(messages) {
+	if (!Array.isArray(messages)) return messages;
+	let changed = false;
+	const out = messages.map((message) => {
+		if (message?.role !== "assistant" || !Array.isArray(message.content)) return message;
+		let last = -1;
+		for (let i = 0; i < message.content.length; i++) {
+			const block = message.content[i];
+			// The same block `beatOne` stamps: one whose text still says something once its marker is gone.
+			// A block that is only a marker is not the slot's to clear.
+			if (block?.type === "text" && stripTrailingMarkers(String(block.text ?? "")).trim() !== "") last = i;
+		}
+		if (last < 0) return message;
+		const text = String(message.content[last].text ?? "");
+		const stripped = stripTrailingMarkers(text);
+		if (stripped === text) return message;
+		const content = message.content.slice();
+		content[last] = { ...content[last], text: stripped };
+		changed = true;
+		return { ...message, content };
 	});
 	return changed ? out : messages;
 }
@@ -394,26 +430,6 @@ export function splitThinking(message, names) {
 	return { thinking: mergeCotPieces(all), plaintext: mergeCotPieces(plain) };
 }
 
-/** Read visible reply text from `message` without parsing any leading `<tag>` as a fence. */
-export function unextractedReply(message) {
-	const texts = [];
-	for (const block of message?.content ?? []) {
-		if (block?.type === "text") texts.push(String(block.text ?? ""));
-	}
-	for (let i = texts.length - 1; i >= 0; i--) {
-		const stripped = stripTrailingMarkers(texts[i]);
-		if (stripped.trim() !== "") {
-			texts[i] = stripped;
-			break;
-		}
-		texts[i] = "";
-	}
-	const b0 = texts.findIndex((t) => t.trim() !== "");
-	if (b0 < 0) return "";
-	const rawReply = texts.slice(b0).join("\n\n").replace(/^(?:[ \t]*\r?\n)+/, "").trimEnd();
-	return stripTrailingMarkers(rawReply);
-}
-
 /** Match a configured opening fence tag at the very start of `text` (ignoring leading whitespace). */
 function matchLeadingOpenTag(text, names) {
 	const match = /^\s*<([A-Za-z_][A-Za-z0-9_-]*)>/.exec(text);
@@ -423,81 +439,192 @@ function matchLeadingOpenTag(text, names) {
 	return known ? { tag: lowered, afterOpen: match[0].length } : null;
 }
 
-/** Strip the separator between a closing fence tag and the visible reply that follows it. */
+/**
+ * Strip the separator this writer puts between a closing fence tag and the reply.
+ *
+ * The writer's separator is exactly the two LF bytes `withFence` writes after the fence, and nothing
+ * else. It is removed only when it is the prefix; any other bytes — a single newline, CRLF, spaces or a
+ * tab that lead the author's reply — are the author's and stay. So a composed turn is a fixed point and
+ * no authored byte is ever mistaken for the writer's.
+ */
 function trimAfterFence(text) {
-	if (/^[ \t]*\r?\n/.test(text)) return text.replace(/^(?:[ \t]*\r?\n)+/, "");
-	return text.replace(/^[ \t]+/, "");
+	return text.startsWith("\n\n") ? text.slice(2) : text;
 }
 
 /**
- * Parse an assistant message into `{ thinking, plaintext, interior, reply, hadFence }`.
+ * The tail as it arrived, carriers included.
+ *
+ * An empty text block is a signed carrier: providers pair a reasoning item with it, so the forge writer
+ * keeps it and may fill it. `transcribe` is the slot that owns signature stripping, and its own cleaner
+ * drops what it emptied — the shared representation never does.
+ */
+function tailOf(message) {
+	const out = [];
+	for (const block of message?.content ?? []) {
+		if (block?.type === "thinking") continue;
+		if (block?.type === "text") out.push({ kind: "text", block, text: String(block.text ?? "") });
+		else out.push({ kind: "block", block });
+	}
+	return out;
+}
+
+/** The visible content of a compacted tail as message blocks, each block exactly where it arrived. */
+function tailContent(tail) {
+	return tail
+		.map((item) =>
+			item.kind === "block"
+				? scrubOtherBlock(item.block)
+				: scrubTextBlock(item.block, item.text),
+		)
+		// `transcribe` owns signatures, so an empty text block is dropped here, after its signature went.
+		.filter((block) => block.type !== "text" || block.text !== "");
+}
+
+/** The ordered tail as message blocks, untouched: the forge writer keeps every byte it was given. */
+export function tailBlocks(tail) {
+	return tail.map((item) => (item.kind === "block" ? item.block : { ...item.block, text: item.text }));
+}
+/** The tail with a live cot call's argument replaced, in place (the forge writer's form). */
+export function tailWithCall(tail, target, thought) {
+	return tail.map((item) =>
+		item.kind === "block" && item.block === target
+			? { kind: "block", block: { ...item.block, arguments: { ...item.block.arguments, thought } } }
+			: item,
+	);
+}
+
+/** The tail with a live cot call's argument replaced, in place. */
+function tailWithMergedCall(tail, target, mergedThought) {
+	return tail.map((item) => {
+		if (item.kind !== "block" || item.block !== target) return item;
+		const clean = scrubOtherBlock(item.block);
+		return clean.arguments?.thought === mergedThought
+			? { kind: "block", block: clean }
+			: { kind: "block", block: { ...clean, arguments: { ...clean.arguments, thought: mergedThought } } };
+	});
+}
+
+/** The ordered tail of a message whose fence was already extracted by an earlier pass. */
+export function visibleTail(message) {
+	return tailOf(message);
+}
+
+/** The tail with a fence placed at the head, where the reasoning belongs. */
+export function withFence(tail, fence) {
+	const first = tail.findIndex((item) => item.kind === "text");
+	if (first < 0) return [{ kind: "block", block: { type: "text", text: fence } }, ...tail];
+	// The fence and its own blank line go in front of the text exactly as it arrived: not one byte of the
+	// author's indentation, blank lines or trailing spaces is the writer's to drop. Every later block is
+	// untouched too.
+	const rest = tail[first].text;
+	const text = rest === "" ? fence : `${fence}\n\n${rest}`;
+	return [...tail.slice(0, first), { ...tail[first], text }, ...tail.slice(first + 1)];
+}
+
+/**
+ * Parse an assistant message into `{ thinking, plaintext, interior, hadFence, tail }`.
  *
  * A text CoT fence is recognized only when the first non-whitespace text block opens with `<tag>`
- * for some tag in `names`. Balanced `<tag>` / `</tag>` pairs are tracked so code examples inside
- * reasoning or inside the visible reply never swallow visible prose. An unclosed leading `<tag>`
- * counts as reasoning only when `stopReason === "length"` cut the turn off mid-thought; otherwise
- * the text stays visible prose. `reply` is never passed through `stripTags`, keeping literal tag
- * examples in user-facing answers and code blocks intact.
+ * for some tag in `names`. Balanced `<tag>` / `</tag>` pairs are tracked across blocks so code
+ * examples inside reasoning or inside the visible reply never swallow visible prose, and a fence may
+ * span tool calls. An unclosed leading `<tag>` counts as reasoning only when
+ * `stopReason === "length"` cut the turn off mid-thought; otherwise the text stays visible prose.
+ * `tail` is the ordered reconstruction the writers put their text back into: every unowned block and
+ * every byte the fence did not consume, in the order the message held them.
+ *
+ * No turn marker is removed here. A literal `[turn 42]` is the message's own text, and only `beat`
+ * writes or replaces markers.
  */
 export function splitTurn(message, names) {
 	const { thinking, plaintext } = splitThinking(message, names);
-	const texts = [];
-	for (const block of message?.content ?? []) {
-		if (block?.type === "text") texts.push(String(block.text ?? ""));
-	}
-	for (let i = texts.length - 1; i >= 0; i--) {
-		const stripped = stripTrailingMarkers(texts[i]);
-		if (stripped.trim() !== "") {
-			texts[i] = stripped;
-			break;
-		}
-		texts[i] = "";
-	}
-	const b0 = texts.findIndex((t) => t.trim() !== "");
-	if (b0 < 0) return { thinking, plaintext, interior: "", reply: "", hadFence: false };
+	const tail = tailOf(message);
+	const texts = tail.filter((item) => item.kind === "text");
+	const b0 = texts.findIndex((item) => item.text.trim() !== "");
+	if (b0 < 0) return { thinking, plaintext, interior: "", hadFence: false, tail };
 
-	const lead = matchLeadingOpenTag(texts[b0], names);
+	const lead = matchLeadingOpenTag(texts[b0].text, names);
 	if (!lead) {
-		const rawReply = texts.slice(b0).join("\n\n").replace(/^(?:[ \t]*\r?\n)+/, "").trimEnd();
-		return { thinking, plaintext, interior: "", reply: stripTrailingMarkers(rawReply), hadFence: false };
+		return { thinking, plaintext, interior: "", hadFence: false, tail };
 	}
 
-	const tail = [texts[b0].slice(lead.afterOpen), ...texts.slice(b0 + 1)];
+	// Scan the text items from the opening tag onward, counting nested opens, so a closing tag may sit
+	// in a later block than the opening one, with tool calls in between.
 	const tagPattern = new RegExp(`<(\\/)?${escapeTag(lead.tag)}>`, "gi");
+	// Where this item's fence text starts: just after the opening tag on the first one, at the top of
+	// every later block.
+	const startOf = (at) => (at === b0 ? lead.afterOpen : 0);
 	let depth = 1;
-	let closeBlock = -1;
+	let closeText = -1;
 	let closeStart = -1;
 	let closeEnd = -1;
-	for (let i = 0; i < tail.length; i++) {
-		tagPattern.lastIndex = 0;
-		for (let hit = tagPattern.exec(tail[i]); hit; hit = tagPattern.exec(tail[i])) {
+	for (let i = b0; i < texts.length && depth > 0; i++) {
+		tagPattern.lastIndex = startOf(i);
+		for (let hit = tagPattern.exec(texts[i].text); hit; hit = tagPattern.exec(texts[i].text)) {
 			depth += hit[1] ? -1 : 1;
 			if (depth === 0) {
-				closeBlock = i;
+				closeText = i;
 				closeStart = hit.index;
 				closeEnd = hit.index + hit[0].length;
 				break;
 			}
 		}
-		if (depth === 0) break;
 	}
 
-	if (closeBlock < 0) {
+	if (closeText < 0) {
 		if (message.stopReason === "length") {
-			const interior = mergeCotPieces(tail.map((part) => stripTags(part, names)));
-			return { thinking, plaintext, interior, reply: "", hadFence: true };
+			const interior = mergeCotPieces(
+				texts.slice(b0).map((item, k) => stripTags(item.text.slice(startOf(b0 + k)), names)),
+			);
+			// Only the fence text is consumed: every item keeps its place, and the text the fence covered is
+			// emptied. A tool call, its result and a signed empty carrier all survive, which is what keeps a
+			// truncated turn's calls paired and its carrier signature intact. A text block ahead of the fence
+			// is unconsumed payload and keeps its bytes.
+			let seen = -1;
+			const survivors = tail.map((item) => {
+				if (item.kind !== "text") return item;
+				seen += 1;
+				return seen >= b0 ? { ...item, text: "" } : item;
+			});
+			return { thinking, plaintext, interior, hadFence: true, tail: survivors };
 		}
-		const rawReply = texts.slice(b0).join("\n\n").replace(/^(?:[ \t]*\r?\n)+/, "").trimEnd();
-		return { thinking, plaintext, interior: "", reply: stripTrailingMarkers(rawReply), hadFence: false };
+		return { thinking, plaintext, interior: "", hadFence: false, tail };
 	}
 
-	const insideParts = [...tail.slice(0, closeBlock), tail[closeBlock].slice(0, closeStart)];
+	// Everything up to the closing tag is reasoning; what follows it in the same block is the head of
+	// the visible reply.
+	const insideParts = [];
+	for (let i = b0; i <= closeText; i++) {
+		const item = texts[i];
+		const from = startOf(i);
+		const to = i === closeText ? closeStart : item.text.length;
+		if (to > from) insideParts.push(item.text.slice(from, to));
+	}
 	const interior = mergeCotPieces(insideParts.map((part) => stripTags(part, names)));
-	const closeTail = tail[closeBlock].slice(closeEnd);
-	const restAfter = tail.slice(closeBlock + 1);
-	const rawAfter = (closeTail ? [closeTail, ...restAfter] : restAfter).join("\n\n");
-	const reply = stripTrailingMarkers(trimAfterFence(rawAfter).trimEnd());
-	return { thinking, plaintext, reply, interior, hadFence: true };
+
+	// Rebuild: the consumed text items keep only what followed the closing tag, and everything after the
+	// closing item is untouched. Order is the message's own. The text index is carried along a single
+	// pass instead of being searched for in the list, so a turn with many blocks stays linear.
+	const survivors = [];
+	let at = -1;
+	for (const item of tail) {
+		if (item.kind !== "text") {
+			survivors.push(item);
+			continue;
+		}
+		at += 1;
+		if (at < b0) {
+			// A text block ahead of the fence is not the fence's: it keeps its bytes and its place.
+			survivors.push(item);
+			continue;
+		}
+		if (at > closeText) {
+			survivors.push(item);
+			continue;
+		}
+		const rest = at === closeText ? item.text.slice(closeEnd) : "";
+		survivors.push({ ...item, text: at === closeText ? trimAfterFence(rest) : "" });
+	}
+	return { thinking, plaintext, interior, hadFence: true, tail: survivors };
 }
 
 function sameBlocks(a, b) {
@@ -539,41 +666,6 @@ function scrubEnvelope(message, content) {
 	return next;
 }
 
-function scrubbedNonThinkingNonText(message, replaceIdx = -1, mergedThought = "") {
-	const out = [];
-	for (let i = 0; i < message.content.length; i++) {
-		const block = message.content[i];
-		if (block?.type === "thinking" || block?.type === "text") continue;
-		const clean = scrubOtherBlock(block);
-		if (i === replaceIdx && clean.arguments?.thought !== mergedThought) {
-			out.push({ ...clean, arguments: { ...clean.arguments, thought: mergedThought } });
-		} else {
-			out.push(clean);
-		}
-	}
-	return out;
-}
-
-function scrubbedUnfencedContent(message, replaceIdx = -1, mergedThought = "") {
-	const out = [];
-	for (let i = 0; i < message.content.length; i++) {
-		const block = message.content[i];
-		if (block?.type === "thinking") continue;
-		if (block?.type === "text") {
-			if (!String(block.text ?? "").trim()) continue;
-			out.push(scrubTextBlock(block, block.text));
-			continue;
-		}
-		const clean = scrubOtherBlock(block);
-		if (i === replaceIdx && clean.arguments?.thought !== mergedThought) {
-			out.push({ ...clean, arguments: { ...clean.arguments, thought: mergedThought } });
-		} else {
-			out.push(clean);
-		}
-	}
-	return out;
-}
-
 function sameStamp(message, live) {
 	return message.provider === live.provider && message.api === live.api && message.model === live.id;
 }
@@ -600,12 +692,14 @@ function resolveOptions(options) {
 export function transcribeOne(message, spec, names, index = 0, options = {}) {
 	if (message?.role !== "assistant" || !Array.isArray(message.content)) return message;
 	if (isCotPairMessage(message, names)) {
-		const cleaned = message.content.map((b) => scrubOtherBlock(b));
+		// A pair message carries a signed blank carrier beside its call; the special case exists to hand
+		// back a clean plaintext call, so every carrier signature goes, text carriers included.
+		const cleaned = message.content.map((b) => (b?.type === "text" ? scrubTextBlock(b, b.text) : scrubOtherBlock(b)));
 		return scrubEnvelope(message, cleaned);
 	}
 	// Already transcribed on an earlier pass: preserve visible text (including any literal <tag> examples) as-is.
 	if (message.model === "" && !message.content.some((b) => b?.type === "thinking")) {
-		const content = scrubbedUnfencedContent(message);
+		const content = tailContent(visibleTail(message));
 		return content.length === 0 ? [] : scrubEnvelope(message, content);
 	}
 
@@ -613,8 +707,8 @@ export function transcribeOne(message, spec, names, index = 0, options = {}) {
 	const isForeign = Boolean(live && !sameStamp(message, live));
 	const useThinking = !isForeign || forge;
 	const alreadyExtracted = message.forgedCot === true;
-	const { thinking, plaintext, interior, reply, hadFence } = alreadyExtracted
-		? { ...splitThinking(message, names), interior: "", reply: unextractedReply(message), hadFence: false }
+	const { thinking, plaintext, interior, hadFence, tail } = alreadyExtracted
+		? { ...splitThinking(message, names), interior: "", hadFence: false, tail: visibleTail(message) }
 		: splitTurn(message, names);
 	const thinkingPart = resolveThinkingPart(thinking, plaintext, mode, useThinking);
 
@@ -624,15 +718,11 @@ export function transcribeOne(message, spec, names, index = 0, options = {}) {
 			const liveCall = message.content[liveIdx];
 			const liveThought = stripTags(liveCall.arguments.thought, names).trim();
 			const merged = mergeCotPieces([thinkingPart, interior, liveThought]);
-			const content = hadFence
-				? [...(reply ? [scrubTextBlock(message.content[0], reply)] : []), ...scrubbedNonThinkingNonText(message, liveIdx, merged)]
-				: scrubbedUnfencedContent(message, liveIdx, merged);
+			const content = tailContent(tailWithMergedCall(tail, liveCall, merged));
 			return content.length === 0 ? [] : scrubEnvelope(message, content);
 		}
 		const cot = mergeCotPieces([thinkingPart, interior]);
-		const rest = hadFence
-			? [...(reply ? [scrubTextBlock(message.content[0], reply)] : []), ...scrubbedNonThinkingNonText(message)]
-			: scrubbedUnfencedContent(message);
+		const rest = tailContent(tail);
 		if (!cot) {
 			return rest.length === 0 ? [] : scrubEnvelope(message, rest);
 		}
@@ -644,15 +734,10 @@ export function transcribeOne(message, spec, names, index = 0, options = {}) {
 
 	const cot = mergeCotPieces([thinkingPart, interior]);
 	if (!cot) {
-		const content = hadFence
-			? [...(reply ? [scrubTextBlock(message.content[0], reply)] : []), ...scrubbedNonThinkingNonText(message)]
-			: scrubbedUnfencedContent(message);
+		const content = tailContent(tail);
 		return content.length === 0 ? [] : scrubEnvelope(message, content);
 	}
-
-	const fencedText = reply ? `${cotText(cot, spec.name)}\n\n${reply}` : cotText(cot, spec.name);
-	const content = [scrubTextBlock(message.content[0], fencedText), ...scrubbedNonThinkingNonText(message)];
-	return scrubEnvelope(message, content);
+	return scrubEnvelope(message, tailContent(withFence(tail, cotText(cot, spec.name))));
 }
 
 /** Merge reasoning into an existing preceding `cotPair` call message, scrubbing its stamp as needed. */
@@ -689,8 +774,8 @@ export function transcribeHistory(messages, spec, names, options = {}) {
 			const isForeign = Boolean(live && !sameStamp(message, live));
 			const useThinking = !isForeign || forge;
 			const alreadyExtracted = message.model === "" || message.forgedCot === true;
-			const { thinking, plaintext, interior, reply, hadFence } = alreadyExtracted
-				? { ...splitThinking(message, names), interior: "", reply: unextractedReply(message), hadFence: false }
+			const { thinking, plaintext, interior, hadFence, tail } = alreadyExtracted
+				? { ...splitThinking(message, names), interior: "", hadFence: false, tail: visibleTail(message) }
 				: splitTurn(message, names);
 			const thinkingPart = resolveThinkingPart(thinking, plaintext, mode, useThinking);
 			const cot = mergeCotPieces([thinkingPart, interior]);
@@ -713,9 +798,7 @@ export function transcribeHistory(messages, spec, names, options = {}) {
 					changed = true;
 				}
 			}
-			const rest = hadFence
-				? [...(reply ? [scrubTextBlock(message.content[0], reply)] : []), ...scrubbedNonThinkingNonText(message)]
-				: scrubbedUnfencedContent(message);
+			const rest = tailContent(tail);
 			if (rest.length === 0) {
 				changed = true;
 				continue;

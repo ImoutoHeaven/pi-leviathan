@@ -4,7 +4,7 @@
 # `assistant` takes a string, or a mapping with `text`, an optional `cot`, and an optional `call`.
 # `result` answers the `call` of the assistant before it.
 #
-# This is the file that ships with the extension. A config turns it off with `"turns": null` and
+# This is the file that ships with the extension. A config turns it off with `"turns": false` and
 # names another file with `"turns": "path.yml"`.
 
 - user: |
