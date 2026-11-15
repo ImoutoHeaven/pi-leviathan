@@ -1,6 +1,6 @@
 # pi-leviathan
 
-`pi-leviathan` configures eight independent per-model slots in Pi:
+`pi-leviathan` configures nine independent per-model slots in Pi:
 
 - `persona` prepends text to the system prompt
 - `gate` declares the `ask_authorize_gate` tool
@@ -10,6 +10,7 @@
 - `transcribe` promotes reasoning into unsigned plaintext fences and removes `thinking` blocks
 - `beat` stamps visible assistant replies with their position
 - `scrub` rewrites the outbound prompt so a gateway reads different bytes
+- `cotprompt` states the cot format in the system prompt
 
 Each slot switches on or off independently. A model can run `forge` alone, or pair `persona` and `gate`
 while leaving `turns` off. Every switch defaults to `false`, so installing the extension without a
@@ -27,7 +28,7 @@ pi install /path/to/pi-leviathan
 
 `pi -e ./index.ts` loads the extension for a single run. `index.ts` resolves `prompt.md`, `config.js`,
 `channel.js`, `cot.js`, `gate.js`, `turns.js`, `forge.js`, `scrub.js`, and `commands.ts` from its own
-directory. If `yaml` is missing, `turns` is disabled and the remaining seven slots still work.
+directory. If `yaml` is missing, `turns` is disabled and the remaining eight slots still work.
 
 ## Configure
 
@@ -47,7 +48,8 @@ Start from `leviathan.example.json`:
 		"cot": "text:think",
 		"transcribe": false,
 		"beat": false,
-		"scrub": false
+		"scrub": false,
+		"cotprompt": false
 	},
 	"inherit": "keyed",
 	"rules": [
@@ -60,7 +62,8 @@ Start from `leviathan.example.json`:
 			"forge": true,
 			"transcribe": true,
 			"beat": true,
-			"scrub": true
+			"scrub": true,
+			"cotprompt": true
 		},
 		{
 			"provider": "deepseek",
@@ -90,7 +93,7 @@ character sequence, patterns without `*` match exact strings, and matching ignor
 One invalid value or unknown key rejects the entire file, reports the error once, and falls back to
 the built-in record.
 
-### The eight slots
+### The slots
 
 | Slot | Values | Effect |
 |---|---|---|
@@ -102,6 +105,7 @@ the built-in record.
 | `transcribe` | `false`, `true`, or `"strict"` | Rewrites turns into unsigned fences and removes all `thinking` blocks and signatures. `true` merges all readable `thinking` blocks with inline fences; `"strict"` keeps native plaintext `thinking` and inline fences while dropping encrypted `thinking` summaries |
 | `beat` | `false` or `true` | Appends `[turn <position>]` to the last text block of assistant replies that carry visible text |
 | `scrub` | `false`, `true`, or a path | Rewrites the matched strings in the outbound prompt. `true` selects the shipped `scrub.yml`, whose scope is the system prompt and user messages |
+| `cotprompt` | `false` or `true` | Writes a plain-text format instruction for the cot form `cot` resolves to. It follows the persona when one is delivered and otherwise follows Pi's own preamble sentence, ahead of every wrapped section. Adds no section, tag or marker |
 
 Each slot resolves independently down four layers and records which layer answered:
 
@@ -109,7 +113,7 @@ Each slot resolves independently down four layers and records which layer answer
 session  ->  the first matching rule  ->  the file's default  ->  the built-in record
 ```
 
-A rule that sets only `gate` leaves the other seven slots to `default` and the built-in record, and
+A rule that sets only `gate` leaves the other eight slots to `default` and the built-in record, and
 changing `default.forge` leaves every other slot untouched.
 
 ### forge
@@ -382,8 +386,9 @@ model in the process tree.
 | `/leviathan transcribe on\|off\|strict\|default` | Promote all readable reasoning (`on`), plaintext and inline fences without summaries (`strict`), or leave native blocks (`off`) |
 | `/leviathan beat on\|off\|default` | Stamp visible assistant replies with `[turn <position>]` |
 | `/leviathan scrub on\|off\|<path>\|default` | Rewrite with `scrub.yml`, a custom rule file, or nothing |
+| `/leviathan cotprompt on\|off\|default` | State the cot format in the system prompt, or leave it out |
 | `/leviathan inherit keyed\|tree\|none` | Set child-process inheritance scope |
-| `/leviathan remember` | Prepend this model's complete eight-slot record to `leviathan.json` and apply it |
+| `/leviathan remember` | Prepend this model's complete nine-slot record to `leviathan.json` and apply it |
 | `/leviathan reset` | Clear session overrides and resolve from `leviathan.json` again |
 
 A path typed here may be wrapped in one pair of quotes, so `/leviathan persona "a b.md"` and
@@ -392,18 +397,20 @@ resolved: a relative one from the launch directory, an absolute one as written, 
 A quote that does not close, or that closes before the value ends, is a refused command and the slot
 keeps what it had. A path written in `leviathan.json` is literal, so a quote there is part of the name.
 
-`remember` writes all eight slots, including `false` values, as one rule at the front of `rules`
+`remember` writes all nine slots, including `false` values, as one rule at the front of `rules`
 ahead of any wildcards that would shadow it. Session `on` values for `persona`, `turns` and `scrub`
 are written as `true`, and relative file paths stay relative so the rule remains portable across
 machines. Running `remember` clears memorized session slot overrides and leaves the file byte
 identical on a repeat call.
 
 The status footer shows active switches in a fixed order: 🎭 `persona`, 🛡️ `gate`, 💬 `turns`,
-⚒️ `forge`, 📝 `transcribe`, 🕑 `beat`, 🪒 `scrub`. `Leviathan 🎭🛡️💬⚒️📝🕑🪒` indicates all seven
-are active, `Leviathan ⚒️` indicates `forge` alone, and `Leviathan` indicates all switches are off. A
+⚒️ `forge`, 📝 `transcribe`, 🕑 `beat`, 🪒 `scrub`, 📐 `cotprompt`. `Leviathan 🎭🛡️💬⚒️📝🕑🪒📐`
+indicates all eight are active, `Leviathan ⚒️` indicates `forge` alone, and `Leviathan` indicates all
+switches are off. A
 trailing `!` marks a slot that is on but did not do its work: a `persona` or `turns` file that was
 missing, invalid or never reached the request (a called tool blocked by the session allowlist, a
-transcript with no valid target, another extension forcing the system prompt), or a `scrub` rule file
+transcript with no valid target, another extension forcing the system prompt), a `cotprompt` that
+reached no system prompt, or a `scrub` rule file
 that failed to parse.
 
 ## Subagents
@@ -547,7 +554,7 @@ node check.mjs
 `node check.mjs` tests slot resolution, `PI_LEVIATHAN` inheritance, prompt head projection and stock
 preamble withholding, `remember` writes, gate rulings, YAML turn parsing and splicing, `forge` and
 `transcribe` (`true` and `"strict"`) purity, footer rendering, README examples, and `prompt.md`
-invariants. It runs 1728 slot combinations for prefix stability and fixed-point idempotence, with the
+invariants. It runs 3456 slot combinations for prefix stability and fixed-point idempotence, with the
 `scrub` slot taking three values: off, the shipped file, and a file that swaps words. Two matrices
 cover every accepted rule shape: one for the obfuscating actions, one for `replace`, checking that a
 second pass of the file's own output does not drift, that undoing what the file wrote recovers its

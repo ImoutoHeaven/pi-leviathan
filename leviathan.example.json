@@ -7,7 +7,8 @@
 		"cot": "text:think",
 		"transcribe": false,
 		"beat": false,
-		"scrub": false
+		"scrub": false,
+		"cotprompt": false
 	},
 	"inherit": "keyed",
 	"rules": [
@@ -20,7 +21,8 @@
 			"forge": true,
 			"transcribe": true,
 			"beat": true,
-			"scrub": true
+			"scrub": true,
+			"cotprompt": true
 		},
 		{
 			"provider": "deepseek",

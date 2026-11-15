@@ -356,7 +356,7 @@ export function personaAligned(persona, existing, spec) {
 	const said = String(persona ?? "");
 	const head = String(existing ?? "");
 	if (head === said) return true;
-	if (head.startsWith(said) && /^\s*\n/.test(head.slice(said.length))) return true;
+	if (ownsEnd(head, said)) return true;
 	if (!spec) return false;
 	// A projected head starts with the persona's first rune, or with a frame where a replacement rule
 	// rewrote the persona's first word.
@@ -372,16 +372,102 @@ export function personaAligned(persona, existing, spec) {
 		if (/^\s*\n/.test(suffix) && scrubText(said + suffix, spec) === head) return true;
 	}
 	// The join may be rewritten as one match with what follows it, so the suffix comes from the head.
-	// Stream candidates to avoid retaining every persona-plus-suffix string.
-	const verify = (source) => scrubText(source, spec) === head;
-	const starts = separatorStarts(head);
-	for (const at of starts) if (verify(said + head.slice(at))) return true;
-	// One current canonical atom that consumed the join: undo that atom alone and keep the tail encoded,
-	// then read the separator runs out of that view.
+	return personaWitness(said, head, spec) !== undefined;
+}
+
+/**
+ * Whether a head that begins with `said` ends the persona at a boundary this file owns: the end of the
+ * head itself, or whitespace that includes an LF. A bare prefix is another word — `P` is a prefix of `PX`,
+ * and a persona written inside that word would split it.
+ */
+function ownsEnd(text, said) {
+	return text.startsWith(said) && (text.length === said.length || /^\s*\n/.test(text.slice(said.length)));
+}
+
+/**
+ * The current text a head was written from, when that text begins with the known persona — or `undefined`.
+ *
+ * This is the whole known-persona answer: the persona plus a suffix taken from the head, put through the
+ * rules, has to reproduce the head exactly. What comes back is that candidate, so a caller can compose at
+ * the persona's own boundary and let the rewrite of the request finish the job. The tail is taken from the
+ * head as it stands, never decoded wholesale, so an authored marker there is not merged into its
+ * neighbours.
+ *
+ * A head that merely starts with the persona's projection is not an answer: the projection of the persona
+ * alone is not the persona's own boundary, and a rule may have rewritten a longer span that happens to
+ * begin the same way. Neither is a candidate whose own end is a bare prefix of the next word: a rule that
+ * roundtrips through a frame does not make `PX` into `P` followed by something.
+ */
+export function personaWitness(persona, head, spec) {
+	const said = String(persona ?? "");
+	const text = String(head ?? "");
+	if (said.length === 0) return undefined;
+	if (text === said) return text;
+	if (!spec) return ownsEnd(text, said) ? text : undefined;
+	// A current atom that straddles the persona's own end comes first: the visible prefix is that atom's
+	// own letters, and composing inside them would split it and leave a stale marker in the tail.
+	const crossing = decodeCrossing(text, said.length, spec);
+	if (crossing !== undefined && ownsEnd(crossing, said) && scrubText(crossing, spec) === text) return crossing;
+	if (ownsEnd(text, said)) return text;
+	// The head may be the persona's own projection with nothing after it, which leaves no separator to
+	// enumerate: the persona is what it was written from.
+	if (scrubText(said, spec) === text) return said;
+	return witnessedBy(text, spec, separatorStarts(text), (view, position) => said + view.slice(position));
+}
+/**
+ * The head with the one current atom that covers `at` read back to its source word, or `undefined`.
+ *
+ * A rule may write an atom over a span that holds the persona's own end, and then the bytes on both sides
+ * belong to that one atom: the head's own text shows the persona only because the atom happens to keep its
+ * letters. Reading that atom back — and no other byte — says where the persona ended when the head was
+ * written, while every other span stays exactly as it is.
+ */
+function decodeCrossing(text, at, spec) {
+	let cursor = 0;
+	let out = "";
+	let found = false;
+	for (const span of spans(text, spec)) {
+		if (span.text !== undefined) {
+			out += span.text;
+			cursor += span.text.length;
+			continue;
+		}
+		const end = cursor + span.atom.length;
+		if (!found && cursor < at && at < end) {
+			const source = span.loose ? stripWritten(span.atom) : spec.atomSourceWord.get(span.atom);
+			if (typeof source !== "string") return undefined;
+			out += source;
+			found = true;
+		} else out += span.atom;
+		cursor = end;
+	}
+	return found ? out : undefined;
+}
+
+/**
+ * The forward witness both identity tests share: split a view of the head at a separator position, put
+ * the two halves back together the way the writer would, and let the rules decide whether that is the
+ * head. A view is the head with one current atom decoded, because a rule may have consumed the join
+ * itself, and the split then exists only inside that atom.
+ *
+ * Nothing here is an inverse: `stripScrub` only ever reads one atom's source word, and the answer is a
+ * forward pass over a candidate. With authored partial markers an inverse is not a normalization, so an
+ * inverse can never stand in for identity.
+ */
+function witnessedBy(head, spec, starts, compose) {
+	const verify = (candidate) => (scrubText(candidate, spec) === head ? candidate : undefined);
+	// Stream candidates to avoid retaining every composed string.
+	for (const at of starts) {
+		const hit = verify(compose(head, at));
+		if (hit !== undefined) return hit;
+	}
 	const view = (text, at, length, decoded) => text.slice(0, at) + decoded + text.slice(at + length);
 	const viewHoldsHead = (decoded) => {
-		for (const position of separatorStarts(decoded)) if (verify(said + decoded.slice(position))) return true;
-		return false;
+		for (const position of separatorStarts(decoded)) {
+			const hit = verify(compose(decoded, position));
+			if (hit !== undefined) return hit;
+		}
+		return undefined;
 	};
 	for (const atom of spec.atoms) {
 		const source = atom.loose ? stripWritten(atom.atom) : spec.atomSourceWord.get(atom.atom);
@@ -396,16 +482,41 @@ export function personaAligned(persona, existing, spec) {
 					if (start < 0 || start + atom.atom.length > head.length) continue;
 					const hit = head.slice(start, start + atom.atom.length);
 					if (!atom.test.test(hit)) continue;
-					if (viewHoldsHead(view(head, start, atom.atom.length, stripWritten(hit)))) return true;
+					const found = viewHoldsHead(view(head, start, atom.atom.length, stripWritten(hit)));
+					if (found !== undefined) return found;
 				}
 			}
 			continue;
 		}
 		for (let start = head.indexOf(atom.atom); start >= 0; start = head.indexOf(atom.atom, start + 1)) {
-			if (viewHoldsHead(view(head, start, atom.atom.length, source))) return true;
+			const found = viewHoldsHead(view(head, start, atom.atom.length, source));
+			if (found !== undefined) return found;
 		}
 	}
-	return false;
+	return undefined;
+}
+
+/**
+ * Whether a system string still carries the block this request would append — the cotprompt text, after
+ * the persona or after pi's own preamble.
+ *
+ * The raw answers are exact: the string is the block, or the block after the writer's own two LFs. With
+ * `scrub` on the string is a projection, so the projection of the block is tested in the same places,
+ * and the join itself is answered forward: every separator position is a place the writer's two LFs
+ * could have stood, and a rule that ate them leaves the split inside the atom it wrote, which the shared
+ * witness reads back one atom at a time. Both sites put the block last, so only the tail is answered.
+ */
+export function guidanceAligned(block, existing, spec) {
+	const said = String(block ?? "");
+	const head = String(existing ?? "");
+	// The writer's separator is two LFs, and nothing shorter: a bare suffix match would read
+	// `BASEFORMAT` as carrying `FORMAT`.
+	const tail = (value) => value === said || value.endsWith(`\n\n${said}`);
+	if (tail(head)) return true;
+	if (!spec) return false;
+	const projected = scrubText(said, spec);
+	if (projected === head || head.endsWith(`\n\n${projected}`)) return true;
+	return witnessedBy(head, spec, separatorStarts(head), (view, position) => `${view.slice(0, position)}\n\n${said}`) !== undefined;
 }
 
 /**

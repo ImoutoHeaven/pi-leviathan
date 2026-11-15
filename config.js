@@ -1,10 +1,10 @@
 /**
  * The rule table and the resolver.
  *
- * The record has eight slots and they are independent: `persona`, `gate`, `turns`, `forge`, `cot`,
- * `transcribe`, `beat` and `scrub`. Nothing here says "this model is a leviathan": a model is
- * whatever its slots resolve to. That is the whole point: a model can carry forge alone, or persona
- * and gate with no turns, and no slot drags another along.
+ * The record has nine slots and they are independent: `persona`, `gate`, `turns`, `forge`, `cot`,
+ * `transcribe`, `beat`, `scrub` and `cotprompt`. Nothing here says "this model is a leviathan": a
+ * model is whatever its slots resolve to. That is the whole point: a model can carry forge alone, or
+ * persona and gate with no turns, and no slot drags another along.
  *
  * Every slot resolves on its own, down the same four layers, and reports which layer answered:
  *
@@ -12,6 +12,10 @@
  *
  * The built-in record turns every switch off, so an extension with nothing configured changes
  * nothing. `cot` falls back to `text:think`, and the writers below are off.
+ *
+ * `cot` says how reasoning is written and `cotprompt` states that format in the system prompt, so the
+ * two slots sit beside each other without depending on each other: `cotprompt` reads the form and the
+ * name `cot` resolves to, and a session can carry either one alone.
  *
  * A rule matches by provider and model: both optional, a missing field matches anything, a pattern
  * without `*` is exact, and `*` is the only wildcard. Every other regex metacharacter is escaped
@@ -71,9 +75,9 @@ export const RESERVED_COT_NAMES = Object.freeze([
 ]);
 
 /** The slots, in the order the footer renders them. */
-export const SLOTS = Object.freeze(["persona", "gate", "turns", "forge", "cot", "transcribe", "beat", "scrub"]);
+export const SLOTS = Object.freeze(["persona", "gate", "turns", "forge", "cot", "transcribe", "beat", "scrub", "cotprompt"]);
 /** The switches, which are what a footer glyph and a panel row report as on or off. */
-export const SWITCHES = Object.freeze(["persona", "gate", "turns", "forge", "transcribe", "beat", "scrub"]);
+export const SWITCHES = Object.freeze(["persona", "gate", "turns", "forge", "transcribe", "beat", "scrub", "cotprompt"]);
 /** The slots a session answer may carry. `inherit` is the scope, not a slot. */
 export const SETTINGS_KEYS = Object.freeze([...SLOTS, "inherit"]);
 
@@ -89,7 +93,7 @@ const TRANSCRIBE_ERROR = 'transcribe must be false, true, or "strict"';
  * is off: installing the extension and writing no config changes no request.
  */
 export function emptyRecord() {
-	return { persona: false, gate: false, turns: false, forge: false, cot: DEFAULT_COT, transcribe: false, beat: false, scrub: false };
+	return { persona: false, gate: false, turns: false, forge: false, cot: DEFAULT_COT, transcribe: false, beat: false, scrub: false, cotprompt: false };
 }
 
 /**
@@ -154,7 +158,7 @@ function slotSpec(slot, value) {
 	if (slot === "persona") return pathSlot(value, DEFAULT_PROMPT);
 	if (slot === "turns") return pathSlot(value, DEFAULT_TURNS);
 	if (slot === "scrub") return pathSlot(value, DEFAULT_SCRUB);
-	if (slot === "gate" || slot === "forge" || slot === "beat") return plainSlot(value);
+	if (slot === "gate" || slot === "forge" || slot === "beat" || slot === "cotprompt") return plainSlot(value);
 	if (slot === "transcribe") return transcribeSlot(value);
 	const cot = cotSpec(value);
 	return cot ? { spec: cotLabel(cot) } : null;
@@ -242,7 +246,7 @@ export function parseConfig(text, dir) {
 	if (!data || typeof data !== "object" || Array.isArray(data)) return { error: "not an object" };
 	for (const key of Object.keys(data)) {
 		if (!CONFIG_KEYS.includes(key)) {
-			const hint = key === "mode" || key === "prompt" || key === "forgeMaxChars" || key === "cotTag" ? " (the record has persona, gate, turns, forge, cot, transcribe and beat)" : "";
+			const hint = key === "mode" || key === "prompt" || key === "forgeMaxChars" || key === "cotTag" ? " (the record has persona, gate, turns, forge, cot, transcribe, beat, scrub and cotprompt)" : "";
 			return { error: `${key} is not a config key (${CONFIG_KEYS.join(", ")})${hint}` };
 		}
 	}

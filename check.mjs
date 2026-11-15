@@ -12,7 +12,7 @@ import { configCots, configPath, cotNames, cotSpec, DEFAULT_COT, DEFAULT_PROMPT,
 import { applies, decode, encode, ENV_NAME, isModelKey, modelKey, modelLabel, publish } from "./channel.js";
 import { loadTurns, parseTurns, toMessages } from "./turns.js";
 import { forgeHistory, forgeOne, isSameModel, ownCot, prefixStable } from "./forge.js";
-import { applyAction, BJOIN, CGJ, FRAME_CLOSE, parseScrub, personaAligned, SCRUB_ACTIONS, SCRUB_SCOPES, scrubMessages, scrubText, SHY, stripScrub, stripWritten, ZW } from "./scrub.js";
+import { applyAction, BJOIN, CGJ, FRAME_CLOSE, guidanceAligned, parseScrub, personaAligned, personaWitness, SCRUB_ACTIONS, SCRUB_SCOPES, scrubMessages, scrubText, SHY, stripScrub, stripWritten, ZW } from "./scrub.js";
 import { COT_ACK, beatClear, beatHistory, beatOne, beatText, cotPair, fenced as carriesCot, opensWith, splitTurn, stripTags, transcribeHistory, transcribeOne } from "./cot.js";
 
 /** A cot spec, as the config parses one. */
@@ -21,6 +21,13 @@ const TEXT_ANALYSIS = { form: "text", name: "analysis" };
 const TOOL_THINK = { form: "toolcall", name: "think" };
 /** The text form's forged message, or null when the turn is left as it is. */
 const forgeText = (message, live, spec = TEXT_THINK, names = [spec.name]) => forgeOne(message, live, spec, 0, names)?.[0] ?? null;
+
+const COT_BLOCK = (name) =>
+	`Reasoning format: write each reasoning step as \`<${name}>\` reasoning \`</${name}>\` at the head of the reply, then the reply after the closing tag. Do not use any other reasoning tag.`;
+const COT_TOOL_BLOCK = (name) =>
+	`Reasoning format: call the \`${name}\` tool with the whole reasoning step as its \`thought\` string argument, then write the reply after the tool result. Do not restate that reasoning as text and do not write a reasoning tag.`;
+/** The block a form and a name produce, as the request carries it. */
+const cotBlock = (cot) => (cot.startsWith("toolcall:") ? COT_TOOL_BLOCK(cot.slice("toolcall:".length)) : COT_BLOCK(cot.slice("text:".length)));
 
 // ---------------------------------------------------------------------------
 // prompt.md content invariants
@@ -225,14 +232,14 @@ assert.equal(globMatch("glm-5.3", "glm-5x3"), false);
 	assert.equal(bare.config.inherit, "keyed");
 	assert.equal(bare.config.dir, "/cfg");
 	assert.deepEqual(emptyConfig("/cfg").default, {}, "and neither does the empty config");
-	assert.deepEqual(emptyRecord(), { persona: false, gate: false, turns: false, forge: false, cot: "text:think", transcribe: false, beat: false, scrub: false });
+	assert.deepEqual(emptyRecord(), { persona: false, gate: false, turns: false, forge: false, cot: "text:think", transcribe: false, beat: false, scrub: false, cotprompt: false });
 	const resolved = resolveMode(bare.config, { provider: "any", id: "model" });
 	assert.deepEqual(
-		{ persona: resolved.persona, gate: resolved.gate, turns: resolved.turns, forge: resolved.forge, cot: resolved.cot, transcribe: resolved.transcribe, beat: resolved.beat, scrub: resolved.scrub },
+		{ persona: resolved.persona, gate: resolved.gate, turns: resolved.turns, forge: resolved.forge, cot: resolved.cot, transcribe: resolved.transcribe, beat: resolved.beat, scrub: resolved.scrub, cotprompt: resolved.cotprompt },
 		emptyRecord(),
 		"every slot falls through to the built-in record",
 	);
-	assert.deepEqual(resolved.sources, { persona: "builtin", gate: "builtin", turns: "builtin", forge: "builtin", cot: "builtin", transcribe: "builtin", beat: "builtin", scrub: "builtin" });
+	assert.deepEqual(resolved.sources, { persona: "builtin", gate: "builtin", turns: "builtin", forge: "builtin", cot: "builtin", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin" });
 	assert.equal(resolved.ruleIndex, -1);
 }
 
@@ -254,11 +261,11 @@ assert.equal(globMatch("glm-5.3", "glm-5x3"), false);
 	assert.equal(config.error, undefined);
 	const one = resolveMode(config, { provider: "a", id: "one" });
 	assert.deepEqual(
-		{ persona: one.persona, gate: one.gate, turns: one.turns, forge: one.forge, cot: one.cot, transcribe: one.transcribe, beat: one.beat, scrub: one.scrub },
-		{ persona: DEFAULT_PROMPT, gate: true, turns: false, forge: false, cot: "text:think", transcribe: false, beat: false, scrub: false },
+		{ persona: one.persona, gate: one.gate, turns: one.turns, forge: one.forge, cot: one.cot, transcribe: one.transcribe, beat: one.beat, scrub: one.scrub, cotprompt: one.cotprompt },
+		{ persona: DEFAULT_PROMPT, gate: true, turns: false, forge: false, cot: "text:think", transcribe: false, beat: false, scrub: false, cotprompt: false },
 		"a rule that names gate leaves the other six to the layers below it",
 	);
-	assert.deepEqual(one.sources, { persona: "default", gate: "rule", turns: "builtin", forge: "builtin", cot: "default", transcribe: "builtin", beat: "builtin", scrub: "builtin" });
+	assert.deepEqual(one.sources, { persona: "default", gate: "rule", turns: "builtin", forge: "builtin", cot: "default", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin" });
 
 	const two = resolveMode(config, { provider: "a", id: "two" });
 	assert.deepEqual(
@@ -266,7 +273,7 @@ assert.equal(globMatch("glm-5.3", "glm-5x3"), false);
 		{ persona: DEFAULT_PROMPT, gate: false, turns: DEFAULT_TURNS, forge: true },
 		"a rule that names turns and forge leaves persona and gate alone",
 	);
-	assert.deepEqual(two.sources, { persona: "default", gate: "builtin", turns: "rule", forge: "rule", cot: "default", transcribe: "builtin", beat: "builtin", scrub: "builtin" });
+	assert.deepEqual(two.sources, { persona: "default", gate: "builtin", turns: "rule", forge: "rule", cot: "default", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin" });
 
 	const three = resolveMode(config, { provider: "a", id: "three" });
 	assert.equal(three.persona, false, "a rule turns a slot off that the file turned on");
@@ -289,7 +296,7 @@ assert.equal(globMatch("glm-5.3", "glm-5x3"), false);
 		"/cfg",
 	).config;
 	const x = resolveMode(moved, { provider: "a", id: "x" });
-	assert.deepEqual({ ...x.sources }, { persona: "default", gate: "rule", turns: "default", forge: "default", cot: "builtin", transcribe: "builtin", beat: "builtin", scrub: "builtin" });
+	assert.deepEqual({ ...x.sources }, { persona: "default", gate: "rule", turns: "default", forge: "default", cot: "builtin", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin" });
 	assert.equal(x.gate, false);
 }
 console.log("ok record resolution");
@@ -3372,7 +3379,7 @@ console.log("ok remember refuses a file it cannot read whole");
 	const write = (data) => writeFileSync(configFile, JSON.stringify(data, null, "\t"));
 	const read = () => JSON.parse(readFileSync(configFile, "utf8"));
 	const resolved = () => resolveMode(parseConfig(readFileSync(configFile, "utf8"), tempDir).config, LEVIATHAN);
-	const slots = (rule) => ({ persona: rule.persona, gate: rule.gate, turns: rule.turns, forge: rule.forge, cot: rule.cot, transcribe: rule.transcribe, beat: rule.beat, scrub: rule.scrub });
+	const slots = (rule) => ({ persona: rule.persona, gate: rule.gate, turns: rule.turns, forge: rule.forge, cot: rule.cot, transcribe: rule.transcribe, beat: rule.beat, scrub: rule.scrub, cotprompt: rule.cotprompt });
 
 	// A wildcard in force: the exact rule takes its values and moves in front of it.
 	const custom = join(tempDir, "custom.md");
@@ -3388,7 +3395,7 @@ console.log("ok remember refuses a file it cannot read whole");
 	assert.equal(data.rules.length, 2, "the exact rule mounts in front of the wildcard, which is kept");
 	assert.equal(data.rules[0].provider, "CLIProxy-Chat", "the rule is written for the live model, literally");
 	assert.equal(data.rules[0].model, "deepseek-flash", "and never with a pattern");
-	assert.deepEqual(slots(data.rules[0]), { persona: custom, gate: true, turns: false, forge: true, cot: "text:reasoning", transcribe: false, beat: false, scrub: false });
+	assert.deepEqual(slots(data.rules[0]), { persona: custom, gate: true, turns: false, forge: true, cot: "text:reasoning", transcribe: false, beat: false, scrub: false, cotprompt: false });
 	assert.equal(data.default.persona, false, "the file's default is left alone");
 	assert.equal(resolved().ruleIndex, 0, "and the model now resolves through the new rule");
 
@@ -3420,7 +3427,7 @@ console.log("ok remember refuses a file it cannot read whole");
 	await command.handler("transcribe strict", ctx);
 	await command.handler("remember", ctx);
 	data = read();
-	assert.deepEqual(slots(data.rules[0]), { persona: true, gate: true, turns: true, forge: true, cot: "text:reasoning", transcribe: "strict", beat: false, scrub: false }, "session on values normalize to portable true and strict persists");
+	assert.deepEqual(slots(data.rules[0]), { persona: true, gate: true, turns: true, forge: true, cot: "text:reasoning", transcribe: "strict", beat: false, scrub: false, cotprompt: false }, "session on values normalize to portable true and strict persists");
 	assert.equal(ENV_NAME in process.env, false, "empty session override is cleared from env after remember (#15)");
 
 	// A slot that named the shipped file keeps saying `true` rather than the path it resolved to.
@@ -3437,7 +3444,7 @@ console.log("ok remember refuses a file it cannot read whole");
 	await command.handler("remember", ctx);
 	data = read();
 	assert.equal(data.rules.length, 2, "a rule is added in front of the one that did not match");
-	assert.deepEqual(slots(data.rules[0]), { persona: false, gate: false, turns: false, forge: false, cot: "text:think", transcribe: false, beat: false, scrub: false });
+	assert.deepEqual(slots(data.rules[0]), { persona: false, gate: false, turns: false, forge: false, cot: "text:think", transcribe: false, beat: false, scrub: false, cotprompt: false });
 	assert.equal(data.rules[1].persona, true, "and the rule that did not match is untouched");
 
 	writeConfig([{ provider: "CLIProxy-Chat", model: "deepseek-*", persona: true, gate: true, forge: true }]);
@@ -3625,7 +3632,7 @@ console.log("ok remember refuses a broken file");
 	await command.handler("reset", { model: LEVIATHAN, ui: u });
 	assert.equal(
 		u.notes.at(-1)[1],
-		"leviathan reset (config: persona off, gate off, turns off, forge off, cot text:think, transcribe off, beat off, scrub off)",
+		"leviathan reset (config: persona off, gate off, turns off, forge off, cot text:think, transcribe off, beat off, scrub off, cotprompt off)",
 		"a model no rule names gets the built-in record",
 	);
 	writeConfig([{ provider: "CLIProxy-Chat", model: "deepseek-*", persona: true, gate: true, forge: true }]);
@@ -4892,6 +4899,15 @@ function assertPreambleKnown(file) {
 	);
 }
 
+/**
+ * The rendered prompt, from the installed host's own renderer: content first, then the sections the host
+ * wraps, joined by one blank line. Resolved from the package that is running, so the order asserted
+ * below is the order the real request has.
+ */
+const HOST_TEXT = join(dirname(resolvePiPackage()), "pi-ai", "dist", "utils", "text.js");
+assert.ok(existsSync(HOST_TEXT), `the resolved pi package has no text renderer: ${HOST_TEXT}`);
+const { getSystemMessageText: hostText } = await import(pathToFileURL(HOST_TEXT).href);
+
 // The guard's own failure modes, so it cannot go quiet: an unknown assigned value, an old wording
 // that only survives as a comment or a dead branch, a file that assigns no recognizable literal,
 // and the spellings a known value legitimately takes.
@@ -5447,7 +5463,7 @@ console.log("ok scrub");
 	assert.ok(out?.messages, "the slot alone reaches the request with no other slot on");
 	assert.ok(!out.messages[0].sections[PREAMBLE].includes("running inside pi"), "the stock sentence travels rewritten");
 	assert.equal(out.messages[0].sections.cwd, "C", "a section with no match is untouched");
-	const marks = { persona: "\u{1F3AD}", gate: "\u{1F6E1}\u{FE0F}", turns: "\u{1F4AC}", forge: "\u2692\u{FE0F}", transcribe: "\u{1F4DD}", beat: "\u{1F551}", scrub: "\u{1FA92}" };
+	const marks = { persona: "\u{1F3AD}", gate: "\u{1F6E1}\u{FE0F}", turns: "\u{1F4AC}", forge: "\u2692\u{FE0F}", transcribe: "\u{1F4DD}", beat: "\u{1F551}", scrub: "\u{1FA92}", cotprompt: "\u{1F4D0}" };
 	assert.equal(statusOf(lastStatus(u)).body, marks.scrub, "the footer names the slot");
 	assert.equal(guard({ type: "context_with_system", messages: out.messages }, { model, ui: u }), undefined, "and a second pass is a no-op");
 
@@ -6205,7 +6221,7 @@ console.log("ok a failed turn is not promoted or merged");
 		assert.doesNotMatch(u.notes.at(-1)[1], /not applied/, "no ghost session override after remember");
 	}
 
-	// 4. Exhaustive 1728-combination single-pass prefix stability & multi-pass fixed-point idempotence!
+	// 4. Exhaustive 3456-combination single-pass prefix stability & multi-pass fixed-point idempotence!
 	{
 		const command = commands.get("leviathan");
 		let checked = 0;
@@ -6257,6 +6273,9 @@ console.log("ok a failed turn is not promoted or merged");
 		const model = { provider: "CLIProxy-Chat", api: "custom-api", id: "deepseek-flash" };
 		const u = ui();
 		await command.handler("reset", { model, ui: u });
+		// The value the host itself writes into this section: it wraps every section but `preamble` in
+		// `<name>...</name>`, so the order assertions below read the wrapped shape, not a bare value.
+		const NATIVE_CWD = "<cwd>\nC\n</cwd>";
 
 		for (const persona of [false, true]) {
 			for (const gateSlot of [false, true]) {
@@ -6266,17 +6285,18 @@ console.log("ok a failed turn is not promoted or merged");
 							for (const transcribe of [false, true, "strict"]) {
 								for (const beat of [false, true]) {
 									for (const scrub of [false, true, swapFile]) {
+									for (const cotprompt of [false, true]) {
 									for (const compacted of [false, true]) {
-										writeConfig([{ provider: model.provider, model: model.id, persona, gate: gateSlot, turns, forge, cot, transcribe, beat, scrub }]);
+										writeConfig([{ provider: model.provider, model: model.id, persona, gate: gateSlot, turns, forge, cot, transcribe, beat, scrub, cotprompt }]);
 										await before({ systemPromptOptions: { sections: {} } }, { model, ui: u });
 
 										const prefixMsgs = compacted
 											? [
-													head("", { [PREAMBLE]: STOCK_PREAMBLE, cwd: "C" }),
+													head("", { [PREAMBLE]: STOCK_PREAMBLE, cwd: NATIVE_CWD }),
 													{ role: "compactionSummary", summary: "Compacted window", tokensBefore: 5000, timestamp: 1 },
 												]
 											: [
-													head("", { [PREAMBLE]: STOCK_PREAMBLE, cwd: "C" }),
+													head("", { [PREAMBLE]: STOCK_PREAMBLE, cwd: NATIVE_CWD }),
 													{ role: "user", content: [{ type: "text", text: "u1" }], timestamp: 1 },
 												];
 										const h1 = [
@@ -6298,9 +6318,28 @@ console.log("ok a failed turn is not promoted or merged");
 										// it is skipped whenever the scope is not the one the file names.
 										if (JSON.stringify(out2 ?? h2).includes(`${BJOIN}ask two${FRAME_CLOSE}`)) swapFired++;
 										else if (scrub !== false && JSON.stringify(out2 ?? h2).includes("u2")) swapMissed.push({ turns, transcribe, persona });
-										assert.equal(prefixStable(out1, out2), null, `prefix unstable for combo ${JSON.stringify({ persona, gateSlot, turns, forge, cot, transcribe, beat, scrub, compacted })}`);
+										// The cotprompt block is one string in one place: after the persona when one is
+										// delivered and after pi's own preamble otherwise, and always ahead of every
+										// section the host wraps. It is measured in the rendered prompt the host itself
+										// produces, not in the fields behind it.
+										const rendered = hostText(out1[0]);
+										const place = JSON.stringify({ persona, cotprompt, cot, scrub, compacted });
+										assert.ok(rendered.includes(NATIVE_CWD), `the host wraps the fixture's own cwd section: ${place}`);
+										if (cotprompt) {
+											const block = cotBlock(cot);
+											assert.equal(rendered.split(block).length - 1, 1, `the block appears once: ${place}`);
+											const blockAt = rendered.indexOf(block);
+											// Something the request already carried sits ahead of it: the persona when one is
+											// delivered, pi's own preamble sentence otherwise. Either way it leads the first section
+											// the host wraps.
+											assert.ok(blockAt > 0, `the block follows the persona or the preamble: ${place}`);
+											assert.ok(blockAt < rendered.indexOf(NATIVE_CWD), `the block leads every wrapped section: ${place}`);
+										} else {
+											assert.equal(rendered.includes("Reasoning format:"), false, `no block when the slot is off: ${place}`);
+										}
+										assert.equal(prefixStable(out1, out2), null, `prefix unstable for combo ${JSON.stringify({ persona, gateSlot, turns, forge, cot, transcribe, beat, scrub, cotprompt, compacted })}`);
 										const secondPass = guard({ type: "context_with_system", messages: out2 }, { model, ui: u });
-										assert.equal(secondPass, undefined, `second pass drifted for combo ${JSON.stringify({ persona, gateSlot, turns, forge, cot, transcribe, beat, scrub, compacted })}`);
+										assert.equal(secondPass, undefined, `second pass drifted for combo ${JSON.stringify({ persona, gateSlot, turns, forge, cot, transcribe, beat, scrub, cotprompt, compacted })}`);
 										checked++;
 									}
 									}
@@ -6311,11 +6350,12 @@ console.log("ok a failed turn is not promoted or merged");
 				}
 			}
 		}
-		assert.equal(checked, 1728, "all 1728 slot combinations verified, the swap file among them");
+		}
+		assert.equal(checked, 3456, "all 3456 slot combinations verified, the swap file among them");
 		// One third of the matrix runs the swap file, and every one of those combinations has to put the
 		// replacement on the user message. A combination where the rule cannot fire says nothing about the
 		// path the third scrub value is there to cover.
-		assert.equal(swapFired, 576, `the swap fires on the user message in every swapped combination: ${JSON.stringify(swapMissed.slice(0, 5))}`);
+		assert.equal(swapFired, 1152, `the swap fires on the user message in every swapped combination: ${JSON.stringify(swapMissed.slice(0, 5))}`);
 	}
 	writeConfig([{ provider: "CLIProxy-Chat", model: "deepseek-*", persona: true, gate: true, forge: true }]);
 }
@@ -7037,7 +7077,7 @@ console.log("ok a failed turn is not promoted or merged");
 
 	writeConfig([{ provider: "CLIProxy-Chat", model: "deepseek-*", persona: true, gate: true, forge: true }]);
 }
-console.log("ok 1728-combination prefix stability & multi-pass idempotence");
+console.log("ok 3456-combination prefix stability & multi-pass idempotence");
 
 delete process.env.PI_LEVIATHAN_CONFIG;
 delete process.env[ENV_NAME];
@@ -7363,6 +7403,408 @@ console.log("ok the witness fits a small heap");
 	await command.handler("reset", { model, ui: ui() });
 }
 console.log("ok a steady projected head is aligned through one forward pass");
+
+// The cotprompt block's own identity, on the two sites it is written at. Both are forward-verified: the
+// answer is a rewrite of a candidate, never an inverse, and a rule that consumed the join is recovered
+// one atom at a time.
+{
+	const spec = (rules) => {
+		const parsed = parseScrub(JSON.stringify({ scope: "system", rules }));
+		assert.ok(parsed.spec, parsed.error);
+		return parsed.spec;
+	};
+	const BLOCK = cotBlock("text:notes");
+	const plain = null;
+	assert.equal(guidanceAligned(BLOCK, BLOCK, plain), true, "the block alone is aligned");
+	assert.equal(guidanceAligned(BLOCK, `BASE${NL}${NL}${BLOCK}`, plain), true, "and after the writer's two LFs");
+	assert.equal(guidanceAligned(BLOCK, `BASE${BLOCK}`, plain), false, "a bare suffix is not the block");
+	assert.equal(guidanceAligned(BLOCK, `BASE${NL}${BLOCK}${NL}${NL}TAIL`, plain), false, "and a block in the middle is not at the end");
+	// A block the rules rewrite is present in its projection.
+	const styled = spec([{ match: "Reasoning", action: "replace", text: "Thinking" }]);
+	const projected = scrubText(BLOCK, styled);
+	assert.notEqual(projected, BLOCK);
+	assert.equal(guidanceAligned(BLOCK, projected, styled), true, "the projection of the block alone is the block");
+	assert.equal(guidanceAligned(BLOCK, `BASE${NL}${NL}${projected}`, styled), true, "and so is its projection at the tail");
+	assert.equal(guidanceAligned(BLOCK, `BASE${NL}${NL}${BLOCK}${NL}${NL}more`, styled), false, "a head that ends past the block is not aligned");
+	// A cross-join rule is answered forward: the split exists only inside the atom it wrote.
+	const bridged = spec([{ match: `BASE${NL}${NL}${BLOCK}`, action: "replace", text: "joined" }]);
+	const joined = scrubText(`BASE${NL}${NL}${BLOCK}`, bridged);
+	assert.equal(joined, `${BJOIN}joined${FRAME_CLOSE}`);
+	assert.equal(guidanceAligned(BLOCK, joined, bridged), true, "a join consumed by a replacement is recognised");
+	// The same with an obfuscating action and an authored partial marker in the base.
+	const cgjJoin = spec([{ match: `${NL}${NL}${BLOCK}`, action: "cgj" }]);
+	const cgjHead = scrubText(`BASE${NL}${NL}${BLOCK}`, cgjJoin);
+	assert.notEqual(cgjHead, `BASE${NL}${NL}${BLOCK}`);
+	assert.equal(guidanceAligned(BLOCK, cgjHead, cgjJoin), true, "a join consumed by a marker is recognised");
+	assert.equal(guidanceAligned("other text", cgjHead, cgjJoin), false, "and an unrelated block is refused");
+	// A base that itself carries a marker the rules write: only a forward pass answers it.
+	const partial = spec([{ match: "alpha beta", action: "cgj" }, { match: "alpha", action: "cgj" }]);
+	const carried = `alpha b${CGJ}eta${NL}${NL}${BLOCK}`;
+	assert.equal(guidanceAligned(BLOCK, scrubText(carried, partial), partial), true, "a partial-marker base is recognised forward");
+}
+console.log("ok the cotprompt block's place");
+
+// cotprompt at the guard boundary: one string, in the two places the host renders, derived from the same
+// cot the writers use, idempotent on a serialized repeat, and off by default.
+{
+	const command = commands.get("leviathan");
+	const ctx = { model: LEVIATHAN, ui: ui() };
+	// The persona the slot is given this round: a temporary sentinel file, written by the test.
+	const personaFile = join(tempDir, "cotpersona.md");
+	const PERSONA = "SENTINEL IDENTITY";
+	writeFileSync(personaFile, PERSONA);
+	const native = () => ({ [PREAMBLE]: STOCK_PREAMBLE, cwd: "<cwd>\nC\n</cwd>" });
+	const textBlock = cotBlock("text:notes");
+	const toolBlock = cotBlock("toolcall:record_step");
+	const once = (block, text) => text.split(block).length - 1;
+	const run_ = (messages) => guard({ type: "context_with_system", messages }, { model: LEVIATHAN, ui: ui() });
+	const twice_ = (out, messages) => run_(out?.messages ?? messages);
+
+	// Standalone: no persona, so the block rides on pi's own preamble value, ahead of every wrapped
+	// section, and the host renders it second.
+	writeConfig([{ provider: LEVIATHAN.provider, model: "deepseek-*", cotprompt: true, cot: "text:notes" }]);
+	await command.handler("reset", ctx);
+	await before({ systemPromptOptions: { sections: {} } }, ctx);
+	const a = run_([head("", native()), turn]);
+	assert.equal(a.messages[0].sections[PREAMBLE], `${STOCK_PREAMBLE}${NL}${NL}${textBlock}`, "the block follows pi's preamble value");
+	assert.equal(a.messages[0].content, "", "and the head itself is untouched");
+	assert.equal(a.messages[0].sections.cwd, "<cwd>\nC\n</cwd>", "an unrelated section keeps its own value");
+	const aText = hostText(a.messages[0]);
+	assert.equal(aText.indexOf(textBlock) > aText.indexOf(STOCK_PREAMBLE), true, "the host renders the block after the preamble");
+	assert.equal(aText.indexOf(textBlock) < aText.indexOf("<cwd>"), true, "and before the wrapped sections");
+	assert.equal(once(textBlock, aText), 1, "once");
+	assert.equal(twice_(a, a.messages), undefined, "and a second pass is a no-op");
+	assert.equal(twice_(structuredClone(a), a.messages), undefined, "a serialized repeat is the same request");
+
+	// A custom preamble is preserved byte for byte, and a request that already carries the block is left
+	// alone whatever sits around it.
+	const custom = run_([head("", { [PREAMBLE]: "CUSTOM PREAMBLE", cwd: "C" }), turn]);
+	assert.equal(custom.messages[0].sections[PREAMBLE], `CUSTOM PREAMBLE${NL}${NL}${textBlock}`, "a custom preamble keeps its text");
+	assert.equal(twice_(custom, custom.messages), undefined, "and the second pass writes nothing");
+	const tailed = run_([head("", { [PREAMBLE]: `CUSTOM PREAMBLE${NL}${NL}${textBlock}`, cwd: "<cwd>\nC\n</cwd>" }), turn]);
+	assert.equal(tailed, undefined, "a block already at the preamble's end is not written again");
+
+	// With a persona delivered, the block follows the persona and pi's own sentence is withheld.
+	writeConfig([{ provider: LEVIATHAN.provider, model: "deepseek-*", persona: personaFile, cotprompt: true, cot: "text:notes" }]);
+	await command.handler("reset", ctx);
+	await before({ systemPromptOptions: { sections: {} } }, ctx);
+	const b = run_([head("E", native()), turn]);
+	assert.equal(b.messages[0].content, `${PERSONA}${NL}${NL}${textBlock}${NL}${NL}E`, "the persona leads and the block follows it");
+	assert.equal(once(PERSONA, b.messages[0].content), 1, "the persona is written once");
+	assert.equal(b.messages[0].sections[PREAMBLE], undefined, "and the stock sentence is withheld as before");
+	assert.equal(twice_(b, b.messages), undefined, "a second pass is a no-op");
+	// A head that already carries the persona alone keeps exactly one copy of it.
+	const carried = run_([head(`${PERSONA}${NL}${NL}ORIGINAL`, native()), turn]);
+	assert.equal(once(PERSONA, carried.messages[0].content), 1, "an existing persona is not written twice");
+	assert.equal(carried.messages[0].content, `${PERSONA}${NL}${NL}${textBlock}${NL}${NL}ORIGINAL`, "the block lands after it, ahead of the unowned tail");
+	assert.equal(twice_(carried, carried.messages), undefined, "and that head is a fixed point");
+	// A word that merely starts with the persona is another word: nothing is written inside it.
+	const suffixWord = run_([head(`${PERSONA}suffix${NL}${NL}ORIGINAL`, native()), turn]);
+	assert.equal(suffixWord.messages[0].content, `${PERSONA}${NL}${NL}${textBlock}${NL}${NL}${PERSONA}suffix${NL}${NL}ORIGINAL`, "a bare prefix is not the persona's boundary");
+	assert.ok(suffixWord.messages[0].content.includes(`${PERSONA}suffix`), "so that word stays whole");
+	assert.equal(twice_(suffixWord, suffixWord.messages), undefined, "and that head is a fixed point");
+	const noBlock = run_([head(`${PERSONA}${NL}${NL}ORIGINAL`, native()), turn]);
+	assert.equal(noBlock?.messages[0].content ?? `x`, `${PERSONA}${NL}${NL}${textBlock}${NL}${NL}ORIGINAL`, "the block is what changed, not the persona");
+
+	// A custom text name reaches the request, and no other tag comes with it.
+	writeConfig([{ provider: LEVIATHAN.provider, model: "deepseek-*", cotprompt: true, cot: "text:analysis" }]);
+	await command.handler("reset", ctx);
+	await before({ systemPromptOptions: { sections: {} } }, ctx);
+	const named = run_([head("", native()), turn]);
+	assert.ok(named.messages[0].sections[PREAMBLE].includes("<analysis>"), "the configured tag is the one the block names");
+	assert.equal(named.messages[0].sections[PREAMBLE].includes("<think>"), false, "and the default tag is not named");
+
+	// The toolcall form declares the tool it names, and the block matches that tool.
+	activeTools = ["read", "bash"];
+	writeConfig([{ provider: LEVIATHAN.provider, model: "deepseek-*", cotprompt: true, cot: "toolcall:record_step" }]);
+	await command.handler("reset", ctx);
+	await before({ systemPromptOptions: { sections: {} } }, ctx);
+	assert.equal(activeTools.includes("record_step"), true, "the named cot tool is declared for the slot alone");
+	const tooled = run_([head("", native()), turn]);
+	assert.equal(tooled.messages[0].sections[PREAMBLE], `${STOCK_PREAMBLE}${NL}${NL}${toolBlock}`, "the block names the tool and its thought argument");
+	assert.equal(tooled.messages[0].sections[PREAMBLE].includes("<think>"), false, "and carries no text fence");
+	// A tool the session cannot declare falls the guidance back to the text fence of the same name.
+	activeTools = ["read", "bash"];
+	toolFilter = (name) => name === "record_step";
+	await before({ systemPromptOptions: { sections: {} } }, ctx);
+	const fellBack = run_([head("", native()), turn]);
+	assert.equal(fellBack.messages[0].sections[PREAMBLE], `${STOCK_PREAMBLE}${NL}${NL}${cotBlock("text:record_step")}`, "a blocked tool is described as the text fence of the same name");
+	toolFilter = null;
+	// The refusal is cleared the way the tool's own slot clears it: a later command re-reads the loadout,
+	// so the next request declares the tool again and the guidance returns to its toolcall form.
+	await command.handler("cot text:notes", ctx);
+	await command.handler(`cot toolcall:record_step`, ctx);
+	await before({ systemPromptOptions: { sections: {} } }, ctx);
+	const restored = run_([head("", native()), turn]);
+	assert.equal(restored.messages[0].sections[PREAMBLE], `${STOCK_PREAMBLE}${NL}${NL}${toolBlock}`, "and restored once the session can declare it again");
+
+	// Orthogonality: the block does not depend on forge, transcribe or turns.
+	for (const extra of [{ forge: true }, { transcribe: true }, { transcribe: "strict" }, { beat: true }, { gate: true }]) {
+		writeConfig([{ provider: LEVIATHAN.provider, model: "deepseek-*", cotprompt: true, cot: "text:notes", ...extra }]);
+		await command.handler("reset", ctx);
+		await before({ systemPromptOptions: { sections: {} } }, ctx);
+		const out = run_([head("", native()), turn]);
+		assert.equal(out.messages[0].sections[PREAMBLE], `${STOCK_PREAMBLE}${NL}${NL}${textBlock}`, `the block is the same with ${JSON.stringify(extra)}`);
+		assert.equal(twice_(out, out.messages), undefined, `and idempotent with ${JSON.stringify(extra)}`);
+	}
+
+	// A moved head is normalised before the markers are numbered, with the slot alone.
+	writeConfig([{ provider: LEVIATHAN.provider, model: "deepseek-*", cotprompt: true, cot: "text:notes", beat: true }]);
+	await command.handler("reset", ctx);
+	await before({ systemPromptOptions: { sections: {} } }, ctx);
+	const bash = { role: "bashExecution", command: "ls", output: "x", timestamp: 0 };
+	const moved = run_([bash, head("", native()), turn]);
+	assert.deepEqual(moved.messages.map((m) => m.role), ["system", "bashExecution", "user"], "the head leads with the slot alone");
+	assert.equal(twice_(moved, moved.messages), undefined, "and the moved layout is a fixed point");
+
+	// A request with no system message reports rather than inventing one.
+	const u0 = ui();
+	const missing = guard({ type: "context_with_system", messages: [turn] }, { model: LEVIATHAN, ui: u0 });
+	assert.equal(missing, undefined, "no system message, no block");
+	assert.ok(u0.notes.some(([, text]) => text.includes("no system message")), "and the loss is reported");
+
+	// A forced prompt is another extension's text: the block is not written into it.
+	{
+		const u1 = ui();
+		const options = { sections: {}, forceSystemPrompt: "FORCED" };
+		await before({ systemPromptOptions: options }, { model: LEVIATHAN, ui: u1 });
+		const forced = guard({ type: "context_with_system", messages: [head("", native()), turn] }, { model: LEVIATHAN, ui: u1 });
+		assert.equal(options.forceSystemPrompt, "FORCED", "the owner's text is left alone");
+		assert.equal((forced?.messages?.[0]?.sections?.[PREAMBLE] ?? STOCK_PREAMBLE).includes("Reasoning format"), false, "and no block is written beside it");
+		assert.equal(statusOf(lastStatus(u1)).lost, true, "the footer reports the block as not delivered");
+	}
+
+	// A transcript that already holds the fabricated block keeps one copy, and the block stays a fixed point.
+	{
+		const tFile = join(tempDir, "cotprompt-turns.yml");
+		writeFileSync(tFile, "- user: q\n- assistant: a\n");
+		writeConfig([{ provider: LEVIATHAN.provider, model: "deepseek-*", cotprompt: true, cot: "text:notes", turns: tFile }]);
+		await command.handler("reset", ctx);
+		await before({ systemPromptOptions: { sections: {} } }, ctx);
+		const spliced = run_([head("", native()), turn]);
+		assert.equal(once(textBlock, spliced.messages[0].sections[PREAMBLE]), 1, "once beside a spliced block");
+		assert.deepEqual(spliced.messages.map((m) => m.role), ["system", "user", "assistant", "user"], "the fabricated pair is spliced ahead of the request");
+		const held = run_(structuredClone(spliced.messages));
+		assert.equal(held, undefined, "a transcript that already holds the block is a no-op");
+	}
+
+	// A scrub rule that consumes the join, with an authored partial marker in the persona: the block is
+	// placed once and the projected head is recognised on the next request.
+	{
+		const sFile = join(tempDir, "cotprompt-join.yml");
+		writeFileSync(
+			sFile,
+			JSON.stringify({
+				scope: "system",
+				rules: [{ match: `beta${NL}${NL}Reasoning format`, action: "cgj" }],
+			}),
+		);
+		const partPersona = join(tempDir, "cotpersona-partial.md");
+		// The marker is authored in the persona itself, so the raw head never equals the source word.
+		writeFileSync(partPersona, `a${CGJ}lpha beta`);
+		writeConfig([{ provider: LEVIATHAN.provider, model: "deepseek-*", persona: partPersona, cotprompt: true, cot: "text:notes", scrub: sFile }]);
+		await command.handler("reset", ctx);
+		await before({ systemPromptOptions: { sections: {} } }, ctx);
+		const first = run_([head("S", { [PREAMBLE]: STOCK_PREAMBLE, cwd: "C" }), turn]);
+		const firstText = first.messages[0].content;
+		assert.equal(firstText.split("Reasoning format").length - 1, 0, "the join is consumed by the rule, so the raw block is not there");
+		assert.ok(firstText.includes(CGJ), "the authored marker is kept in place");
+		assert.equal(firstText.split("Do not use any other reasoning tag.").length - 1, 1, "the block is written once");
+		assert.equal(twice_(first, first.messages), undefined, "and the projected head is recognised as already written");
+	}
+
+	// A rule may rewrite a span that begins with the persona and runs on into the join, so the boundary is
+	// not a byte position in the head. The known-persona witness answers with the text the head was written
+	// from, the block is composed after the persona in it, and the request carries the rewrite of that.
+	{
+		const rules = [{ match: `${PERSONA}${NL}${NL}ORIGINAL`, action: "replace", text: "joined" }];
+		const joinSpec = parseScrub(JSON.stringify({ scope: "system", rules })).spec;
+		const consumed = scrubText(`${PERSONA}${NL}${NL}ORIGINAL`, joinSpec);
+		assert.equal(consumed, joinSpec.atoms[0].atom, "the rule writes one frame over the persona and the join");
+		assert.equal(
+			personaWitness(PERSONA, consumed, joinSpec),
+			`${PERSONA}${NL}${NL}ORIGINAL`,
+			"and the witness answers with the text the head was written from",
+		);
+		const sFile = join(tempDir, "cotprompt-consumed.yml");
+		writeFileSync(sFile, JSON.stringify({ scope: "system", rules }));
+		writeConfig([{ provider: LEVIATHAN.provider, model: "deepseek-*", persona: personaFile, cotprompt: true, cot: "text:notes", scrub: sFile }]);
+		await command.handler("reset", ctx);
+		await before({ systemPromptOptions: { sections: {} } }, ctx);
+		const same = run_([head(consumed, native()), turn]);
+		const written = same.messages[0].content;
+		assert.equal(written, scrubText(`${PERSONA}${NL}${NL}${textBlock}${NL}${NL}ORIGINAL`, joinSpec), "the block is written at the boundary the slot owns");
+		const decoded = stripScrub(written, joinSpec);
+		assert.equal(decoded.split(PERSONA).length - 1, 1, "the persona is in the head once");
+		assert.ok(decoded.indexOf("Reasoning format") < decoded.indexOf("ORIGINAL"), "and the block leads the tail it was placed before");
+		assert.equal(twice_(structuredClone(same), same.messages), undefined, "a cloned repeat writes nothing");
+	}
+
+	// An authored marker in the tail is not merged into its neighbours, and the candidate the witness
+	// answers with is the one the slot composes at.
+	{
+		const rules = [
+			{ match: `${PERSONA}${NL}${NL}ORIGINAL`, action: "replace", text: "JOINED" },
+			{ match: "AB", action: "first" },
+			{ match: "ABC", action: "cgj" },
+		];
+		const authoredSpec = parseScrub(JSON.stringify({ scope: "system", rules })).spec;
+		const tail = `ORIGINALA${ZW}BC`;
+		const head_ = scrubText(`${PERSONA}${NL}${NL}${tail}`, authoredSpec);
+		assert.equal(personaWitness(PERSONA, head_, authoredSpec), `${PERSONA}${NL}${NL}${tail}`, "the witness answers with the authored tail intact");
+		const sFile = join(tempDir, "cotprompt-authored.yml");
+		writeFileSync(sFile, JSON.stringify({ scope: "system", rules }));
+		writeConfig([{ provider: LEVIATHAN.provider, model: "deepseek-*", persona: personaFile, cotprompt: true, cot: "text:notes", scrub: sFile }]);
+		await command.handler("reset", ctx);
+		await before({ systemPromptOptions: { sections: {} } }, ctx);
+		const out = run_([head(head_, native()), turn]);
+		assert.equal(out.messages[0].content, scrubText(`${PERSONA}${NL}${NL}${textBlock}${NL}${NL}${tail}`, authoredSpec), "the request is the exact forward projection of one order");
+		assert.ok(out.messages[0].content.includes(`A${ZW}B`), "and the authored atom is kept");
+		assert.equal(twice_(structuredClone(out), out.messages), undefined, "a cloned repeat writes nothing");
+	}
+
+	// A partial-marker persona the shared witness already answers: the request starts with the authored
+	// persona and the block follows it, whatever the rules did to the join.
+	{
+		const partialPersona = `alpha b${CGJ}eta tail`;
+		const partialFile = join(tempDir, "cotpersona-witness.md");
+		writeFileSync(partialFile, partialPersona);
+		const rules = [
+			{ match: "alpha beta tail\n\nbase", action: "cgj" },
+			{ match: "alpha", action: "cgj" },
+			{ match: "tail\n\nbase", action: "cgj" },
+		];
+		const witnessSpec = parseScrub(JSON.stringify({ scope: "system", rules })).spec;
+		const sFile = join(tempDir, "cotprompt-witness.yml");
+		writeFileSync(sFile, JSON.stringify({ scope: "system", rules }));
+		writeConfig([{ provider: LEVIATHAN.provider, model: "deepseek-*", persona: partialFile, cotprompt: true, cot: "text:notes", scrub: sFile }]);
+		await command.handler("reset", ctx);
+		await before({ systemPromptOptions: { sections: {} } }, ctx);
+		const projected = scrubText(`${partialPersona}${NL}${NL}base`, witnessSpec);
+		const out = run_([head(projected, native()), turn]);
+		const written = out.messages[0].content;
+		assert.equal(written, scrubText(`${partialPersona}${NL}${NL}${textBlock}${NL}${NL}base`, witnessSpec), "the request is the exact forward projection of the authored order");
+		assert.ok(stripScrub(written, witnessSpec).startsWith(partialPersona), "and it starts with the authored persona");
+		assert.equal(twice_(structuredClone(out), out.messages), undefined, "a cloned repeat writes nothing");
+	}
+
+	// A source that merely starts with the persona is not the persona, for every action whose atom can leave
+	// the persona visible: the original source stays contiguous and the block is written ahead of it.
+	for (const { action, match, text } of [
+		{ action: "cgj", match: "PX", text: "XX" },
+		{ action: "first", match: "PX", text: "XX" },
+		{ action: "zw", match: "PX", text: "XX" },
+		{ action: "soft", match: "PROJECT", text: "PROJ­ECT" },
+		{ action: "replace", match: "PX", text: "XX" },
+	]) {
+		const negativeFile = join(tempDir, `cotpersona-negative-${action}.md`);
+		writeFileSync(negativeFile, "P");
+		const rules = [{ match, action, ...(action === "replace" ? { text } : {}) }];
+		const negativeSpec = parseScrub(JSON.stringify({ scope: "system", rules })).spec;
+		const head_ = scrubText(match, negativeSpec);
+		assert.equal(head_.startsWith("P") || action === "replace", true, `${action}: the head is one atom over a word the persona prefixes`);
+		assert.equal(personaWitness("P", head_, negativeSpec), undefined, `${action}: a bare prefix is not the persona`);
+		assert.equal(personaAligned("P", head_, negativeSpec), false, `${action}: and the head is not aligned`);
+		const sFile = join(tempDir, `cotprompt-negative-${action}.yml`);
+		writeFileSync(sFile, JSON.stringify({ scope: "system", rules }));
+		writeConfig([{ provider: LEVIATHAN.provider, model: "deepseek-*", persona: negativeFile, cotprompt: true, cot: "text:notes", scrub: sFile }]);
+		await command.handler("reset", ctx);
+		await before({ systemPromptOptions: { sections: {} } }, ctx);
+		const out = run_([head(head_, native()), turn]);
+		const written = out.messages[0].content;
+		assert.equal(written, `${scrubText(`P${NL}${NL}${textBlock}`, negativeSpec)}${NL}${NL}${head_}`, `${action}: the persona and the block lead the whole original source`);
+		assert.equal(twice_(structuredClone(out), out.messages), undefined, `${action}: a cloned repeat writes nothing`);
+	}
+
+	// A current atom that straddles the persona's own end is read back first, for every action whose atom
+	// can leave the persona visible: composing inside those letters would split the atom and strand its
+	// marker in the tail.
+	for (const action of ["cgj", "first", "zw", "soft"]) {
+		const straddleFile = join(tempDir, `cotpersona-straddle-${action}.md`);
+		writeFileSync(straddleFile, "P");
+		const rules = [{ match: `P${NL}${NL}ORIGINAL`, action }];
+		const straddleSpec = parseScrub(JSON.stringify({ scope: "system", rules })).spec;
+		const head_ = scrubText(`P${NL}${NL}ORIGINAL`, straddleSpec);
+		assert.notEqual(head_, `P${NL}${NL}ORIGINAL`, `${action} rewrites the joined span`);
+		assert.equal(personaWitness("P", head_, straddleSpec), `P${NL}${NL}ORIGINAL`, `${action}: the witness answers with the text the atom was written from`);
+		// The raw head shows the persona only because the atom kept its letters; the fast path must not take it.
+		assert.equal(head_.startsWith("P"), true, `${action}: the persona is visible through the atom`);
+		const sFile = join(tempDir, `cotprompt-straddle-${action}.yml`);
+		writeFileSync(sFile, JSON.stringify({ scope: "system", rules }));
+		writeConfig([{ provider: LEVIATHAN.provider, model: "deepseek-*", persona: straddleFile, cotprompt: true, cot: "text:notes", scrub: sFile }]);
+		await command.handler("reset", ctx);
+		await before({ systemPromptOptions: { sections: {} } }, ctx);
+		const out = run_([head(head_, native()), turn]);
+		const written = out.messages[0].content;
+		assert.equal(written, scrubText(`P${NL}${NL}${textBlock}${NL}${NL}ORIGINAL`, straddleSpec), `${action}: the first pass is the exact forward projection of one order`);
+		const tail = `${NL}${NL}ORIGINAL`;
+		assert.equal(written.endsWith(tail), true, `${action}: the tail carries no marker the split atom left behind`);
+		assert.equal(twice_(structuredClone(out), out.messages), undefined, `${action}: a cloned repeat writes nothing`);
+	}
+
+	// A persona whose whole projection is the head, with nothing after it: the witness answers with the
+	// persona itself, so the block follows it instead of a second copy being prepended.
+	{
+		const emptyFile = join(tempDir, "cotpersona-empty.md");
+		writeFileSync(emptyFile, PERSONA);
+		const rules = [{ match: PERSONA, action: "replace", text: "changed" }];
+		const emptySpec = parseScrub(JSON.stringify({ scope: "system", rules })).spec;
+		const projectedOnly = scrubText(PERSONA, emptySpec);
+		assert.notEqual(projectedOnly, PERSONA, "the rule rewrites the persona and nothing else is there");
+		assert.equal(personaAligned(PERSONA, projectedOnly, emptySpec), true, "the head still says the persona");
+		assert.equal(personaWitness(PERSONA, projectedOnly, emptySpec), PERSONA, "and the witness answers with the persona itself");
+		const sFile = join(tempDir, "cotprompt-empty.yml");
+		writeFileSync(sFile, JSON.stringify({ scope: "system", rules }));
+		writeConfig([{ provider: LEVIATHAN.provider, model: "deepseek-*", persona: emptyFile, cotprompt: true, cot: "text:notes", scrub: sFile }]);
+		await command.handler("reset", ctx);
+		await before({ systemPromptOptions: { sections: {} } }, ctx);
+		const out = run_([head(projectedOnly, native()), turn]);
+		assert.equal(out.messages[0].content, scrubText(`${PERSONA}${NL}${NL}${textBlock}`, emptySpec), "the block follows the persona, with no second copy");
+		assert.equal(twice_(structuredClone(out), out.messages), undefined, "a cloned repeat writes nothing");
+	}
+
+	// The command surface: on, off, default, remember and reset.
+	{
+		writeConfig([{ provider: LEVIATHAN.provider, model: "deepseek-*", cot: "text:notes" }]);
+		const u2 = ui();
+		const c2 = { model: LEVIATHAN, ui: u2 };
+		await command.handler("reset", c2);
+		const completions = command.getArgumentCompletions("cotprompt");
+		assert.deepEqual(completions.map((item) => item.value), ["cotprompt on", "cotprompt off", "cotprompt default"], "the completion table names the slot's own verbs");
+		await command.handler("cotprompt on", c2);
+		assert.equal(u2.notes.at(-1)[1], "cotprompt on");
+		assert.equal(statusOf(lastStatus(u2)).body.includes("\u{1F4D0}"), true, "the footer lights the slot");
+		await run(LEVIATHAN);
+		assert.equal(run_([head("", native()), turn]).messages[0].sections[PREAMBLE].includes(textBlock), true, "and the request carries it");
+		await command.handler("cotprompt off", c2);
+		assert.equal(u2.notes.at(-1)[1], "cotprompt off");
+		await command.handler("cotprompt default", c2);
+		assert.equal(u2.notes.at(-1)[1], "cotprompt default (config)");
+		await command.handler("cotprompt maybe", c2);
+		assert.equal(u2.notes.at(-1)[0], "error", "a value the slot does not take is refused");
+		await command.handler("cotprompt on", c2);
+		await command.handler("remember", c2);
+		const data = JSON.parse(readFileSync(configFile, "utf8"));
+		assert.equal(data.rules[0].cotprompt, true, "remember writes the slot as a switch");
+		await command.handler("reset", c2);
+		assert.equal(u2.notes.at(-1)[1].includes("cotprompt on"), true, "reset reports the value the file now holds");
+	}
+
+	// A request with nothing to place is the same request, byte for byte.
+	{
+		writeConfig([{ provider: LEVIATHAN.provider, model: "deepseek-*" }]);
+		await command.handler("reset", ctx);
+		await before({ systemPromptOptions: { sections: {} } }, ctx);
+		const source = [head("", native()), turn];
+		const before_ = JSON.stringify(source);
+		assert.equal(run_(source), undefined, "the slot off changes no request");
+		assert.equal(JSON.stringify(source), before_, "the source messages are not touched");
+	}
+
+	writeConfig([{ provider: "CLIProxy-Chat", model: "deepseek-*", persona: true, gate: true, forge: true }]);
+	await command.handler("reset", ctx);
+}
+console.log("ok cotprompt at the guard boundary");
 
 // Two exact replacement outputs that `/iu` calls one spelling are still two current frames: each has
 // its own inverse, and neither is folded into the other.

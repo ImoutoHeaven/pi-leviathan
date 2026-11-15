@@ -1,5 +1,5 @@
 /**
- * Eight slots, eight jobs, no bundle.
+ * Nine slots, nine jobs, no bundle.
  *
  * A model is whatever its record resolves to: `persona` puts text at the head of the system prompt
  * and withholds pi's stock identity sentence, `gate` declares `ask_authorize_gate`, `turns` splices a
@@ -8,8 +8,11 @@
  * `toolcall:<name>`), `transcribe` promotes turns into unsigned plaintext fences (`true` merges all
  * readable `thinking`, `"strict"` keeps native plaintext `thinking` and inline fences while dropping
  * encrypted summaries), `beat` stamps visible assistant replies
- * with their turn index, and `scrub` rewrites the strings a gateway pattern-matches in the outbound
- * request.
+ * with their turn index, `scrub` rewrites the strings a gateway pattern-matches in the outbound
+ * request, and `cotprompt` states the cot format in the system prompt.
+ *
+ * `cotprompt` reads the form and the name `cot` resolves to, the way `turns`, `forge` and `transcribe`
+ * already do, so it stays a switch and carries no value of its own.
  *
  * Every slot resolves independently down session -> first matching rule -> the file's `default` ->
  * a built-in record with every switch off. Installing the extension with no config changes nothing.
@@ -43,7 +46,7 @@ import {
 import { COT_ACK, beatClear, beatHistory, transcribeHistory } from "./cot.js";
 import { applies, decode, ENV_NAME, isModelKey, modelKey, modelLabel, publish } from "./channel.js";
 import { forgeHistory } from "./forge.js";
-import { loadScrub, personaAligned, scrubMessages, scrubText } from "./scrub.js";
+import { guidanceAligned, loadScrub, personaAligned, personaWitness, scrubMessages, scrubText } from "./scrub.js";
 import { cachedFile, loadTurns, toMessages } from "./turns.js";
 import { registerCommands } from "./commands.ts";
 
@@ -74,6 +77,7 @@ const GLYPHS = Object.freeze({
 	transcribe: "\u{1F4DD}",
 	beat: "\u{1F551}",
 	scrub: "\u{1FA92}",
+	cotprompt: "\u{1F4D0}",
 });
 
 /**
@@ -127,6 +131,7 @@ type Decision = {
 	gate: boolean;
 	transcribe: TranscribeMode;
 	beat: boolean;
+	cotprompt: boolean;
 	scrubSpec: string | false;
 	scrub: ReturnType<typeof loadScrub>["spec"] | null;
 	cot: string;
@@ -150,6 +155,7 @@ type Settings = {
 	gate?: boolean;
 	transcribe?: TranscribeMode;
 	beat?: boolean;
+	cotprompt?: boolean;
 	turns?: string | false;
 	forge?: boolean;
 	scrub?: string | false;
@@ -182,6 +188,7 @@ type State = {
 		turns: string | false;
 		scrub: string | false;
 		delivered: boolean;
+		prompted: boolean;
 		injected: boolean;
 		scrubbed: boolean;
 	} | null;
@@ -285,6 +292,7 @@ function buildDecision(s: State, ctx: any): Decision {
 		gate: record.gate === true,
 		transcribe: record.transcribe === "strict" ? "strict" : record.transcribe === true,
 		beat: record.beat === true,
+		cotprompt: record.cotprompt === true,
 		scrubSpec: scrubSpec ?? false,
 		scrub,
 		cot: record.cot,
@@ -344,6 +352,31 @@ function project(messages: any[], stripIdentity: boolean) {
 		next[i] = withoutSection(message, PREAMBLE);
 	}
 	return next;
+}
+
+/**
+ * The cotprompt text: how this session writes its reasoning, in the form `cot` resolved to.
+ *
+ * Deterministic English and nothing else: the same cot produces the same bytes, so the block is a fixed
+ * point of every request that carries it and the prefix of a long conversation never moves. It states
+ * the format, not the transport: whether the fence is a tag or a tool call is the cot slot's answer.
+ */
+function cotPromptText(cot: CotForm): string {
+	if (cot.form === "toolcall") {
+		return `Reasoning format: call the \`${cot.name}\` tool with the whole reasoning step as its \`thought\` string argument, then write the reply after the tool result. Do not restate that reasoning as text and do not write a reasoning tag.`;
+	}
+	return `Reasoning format: write each reasoning step as \`<${cot.name}>\` reasoning \`</${cot.name}>\` at the head of the reply, then the reply after the closing tag. Do not use any other reasoning tag.`;
+}
+
+/**
+ * The cotprompt block placed once at the end of a system string, or `undefined` when it is already there.
+ *
+ * Presence is the same forward witness the persona write uses. The end of the string is where pi's own
+ * preamble sentence already sits, which is the site this is used at. No section, tag or marker is added.
+ */
+function cotPromptPlace(existing: string, block: string, spec: any) {
+	if (guidanceAligned(block, existing, spec)) return undefined;
+	return existing ? `${existing}\n\n${block}` : block;
 }
 
 function cotToolDefinition(name: string): any {
@@ -633,7 +666,9 @@ function footerState(current: Decision, delivery: State["delivery"]) {
 				delivery.key === current.key &&
 				delivery.persona === current.persona &&
 				delivery.turns === current.turnsSpec &&
-				((current.persona !== false && !delivery.delivered) || (current.turnsSpec !== false && !delivery.injected)),
+				((current.persona !== false && !delivery.delivered) ||
+					(current.cotprompt && !delivery.prompted) ||
+					(current.turnsSpec !== false && !delivery.injected)),
 		);
 	if (on.length === 0) return lost ? "Leviathan !" : "Leviathan";
 	return `Leviathan ${on.map((slot) => GLYPHS[slot]).join("")}${lost ? "!" : ""}`;
@@ -652,11 +687,21 @@ function noteDelivery(
 	ctx: any,
 	current: Decision,
 	delivered: boolean,
+	prompted: boolean,
 	injected: boolean,
 	scrubbed: boolean,
 ) {
 	const before = s.delivery;
-	s.delivery = { key: current.key, persona: current.persona, turns: current.turnsSpec, scrub: current.scrubSpec, delivered, injected, scrubbed };
+	s.delivery = {
+		key: current.key,
+		persona: current.persona,
+		turns: current.turnsSpec,
+		scrub: current.scrubSpec,
+		delivered,
+		prompted,
+		injected,
+		scrubbed,
+	};
 	if (
 		before &&
 		before.key === s.delivery.key &&
@@ -664,6 +709,7 @@ function noteDelivery(
 		before.turns === s.delivery.turns &&
 		before.scrub === s.delivery.scrub &&
 		before.delivered === s.delivery.delivered &&
+		before.prompted === s.delivery.prompted &&
 		before.injected === s.delivery.injected &&
 		before.scrubbed === s.delivery.scrubbed
 	)
@@ -710,7 +756,12 @@ function turnsWriteCot(specs: TurnSpec[] | null) {
 function wantedTools(current: Decision): string[] {
 	const want: string[] = [];
 	if (current.gate) want.push(GATE_TOOL);
-	if (current.cotForm.form === "toolcall" && (current.forge || current.transcribe !== false || turnsWriteCot(current.turns))) {
+	// One shared cot tool, demanded by every writer that needs it. A consumer that is off withdraws its own
+	// demand and leaves the others alone, so the tool is registered exactly while something calls it.
+	if (
+		current.cotForm.form === "toolcall" &&
+		(current.forge || current.transcribe !== false || turnsWriteCot(current.turns) || current.cotprompt)
+	) {
 		want.push(current.cotForm.name);
 	}
 	return want;
@@ -959,6 +1010,7 @@ function finishScrub(
 	base: any[],
 	original: any[],
 	delivered: boolean,
+	prompted: boolean,
 	injected: boolean,
 	alignedWithInput?: (candidate: any[] | undefined) => boolean,
 ) {
@@ -971,8 +1023,8 @@ function finishScrub(
 			scrubbed = true;
 		}
 	}
-	if (current.persona !== false || current.turnsSpec !== false || current.scrubSpec !== false) {
-		noteDelivery(s, ctx, current, delivered, injected, scrubbed);
+	if (current.persona !== false || current.cotprompt || current.turnsSpec !== false || current.scrubSpec !== false) {
+		noteDelivery(s, ctx, current, delivered, prompted, injected, scrubbed);
 	} else {
 		forgetDelivery(s);
 	}
@@ -1211,14 +1263,15 @@ export default function leviathan(pi: ExtensionAPI) {
 			: current.forge && liveModel
 				? forgeHistory(spoken, liveModel, effectiveCot, current.cotNames)
 				: spoken;
-		// A request that delivers a persona or a fabricated block needs the leading system message at index 0
-		// before `beat` numbers the history, or the markers count turns the later move shifts.
-		const personaCanLead = !forced && Boolean(current.text);
+		// A request that delivers a persona, the cotprompt text or a fabricated block needs the leading system
+		// message at index 0 before `beat` numbers the history, or the markers count turns the later move shifts.
+		const block = current.cotprompt ? cotPromptText(effectiveCot) : "";
+		const promptCanLead = !forced && (Boolean(current.text) || block !== "");
 		const turnsCanLead = !forced && Boolean(current.turns) && missingTurnTool(s, current, activeTools) === null;
 		let laid = rewritten;
-		if (personaCanLead || turnsCanLead) {
+		if (promptCanLead || turnsCanLead) {
 			const head = leadingSystem(laid);
-			const usable = (personaCanLead && head >= 0 && headText(laid[head].content) !== undefined) || turnsCanLead;
+			const usable = (promptCanLead && head >= 0 && headText(laid[head].content) !== undefined) || turnsCanLead;
 			// A held block was cut out of `work`, so the copy keeps the layout this request decided on.
 			if (usable && (head > 0 || (heldBlock && leadingSystem(messages) > 0))) {
 				laid = laid.slice();
@@ -1233,30 +1286,67 @@ export default function leviathan(pi: ExtensionAPI) {
 		if (next === undefined && (marked !== work || withheld)) next = marked;
 		let at = leadingSystem(marked);
 		let delivered = false;
-		if (current.text && !forced) {
+		let prompted = false;
+		if ((current.text || block) && !forced) {
 			const target = at < 0 ? undefined : next === undefined ? marked[at] : next[at];
 			const existing = target ? headText(target.content) : undefined;
+			const label = current.text ? basename(current.persona as string) : "cotprompt";
 			if (existing === undefined) {
 				next = marked === work ? undefined : marked;
 				report(
 					s,
 					ctx,
 					at < 0
-						? `${basename(current.persona as string)} is not delivered (the transcript carries no system message)`
-						: `${basename(current.persona as string)} is not delivered (the leading system message takes no text blocks)`,
+						? `${label} is not delivered (the transcript carries no system message)`
+						: `${label} is not delivered (the leading system message takes no text blocks)`,
 					"warning",
 				);
 			} else {
-				// A second pass sees the text this slot already wrote. With `scrub` on that text is a projection,
-				// and the inverse cannot stand in for identity, so every answer is forward-verified against the
-				// head that is actually there.
-				const aligned = personaAligned(current.text, existing, current.scrub);
-				const content = aligned ? existing : existing ? `${current.text}\n\n${existing}` : current.text;
-				if (content !== existing) {
-					next ??= marked.slice();
-					next[at] = { ...target, content };
+				let content = existing;
+				let sections = target.sections;
+				if (current.text) {
+					// The persona and the cotprompt text are one prefix, and that whole prefix is what identity is
+					// decided on: whatever the transcript holds after it is left byte for byte. A second pass sees the
+					// prefix already there and writes nothing, while with `scrub` on the prefix is forward-verified
+					// against the head that is actually there.
+					const prefix = block ? `${current.text}\n\n${block}` : current.text;
+					if (personaAligned(prefix, existing, current.scrub)) {
+						content = existing;
+					} else {
+						// A rule may have rewritten a span that begins with the persona and runs on into the join, so the
+						// boundary is not a byte position in the head. The known-persona witness answers with the text the
+						// head was written from, the block is composed after the persona in it, and the request carries the
+						// rewrite of that: one order, and every authored marker in the tail stays where it is.
+						const seen = personaWitness(current.text, existing, current.scrub);
+						if (seen !== undefined) {
+							const at = current.text.length;
+							content = block
+								? scrubText(`${seen.slice(0, at)}\n\n${block}${seen.slice(at)}`, current.scrub)
+								: existing;
+						} else {
+							content = existing ? `${prefix}\n\n${existing}` : prefix;
+						}
+					}
+					prompted = block !== "";
+					delivered = true;
+				} else if (block) {
+					// No persona: the block keeps pi's own sentence first, so it goes on the preamble's own value.
+					// The host renders `content` and then every section, which is what makes that the second place
+					// in the request rather than a section of its own.
+					if (sections && typeof sections[PREAMBLE] === "string") {
+						const written = cotPromptPlace(sections[PREAMBLE], block, current.scrub);
+						if (written !== undefined) sections = { ...sections, [PREAMBLE]: written };
+					} else {
+						const written = cotPromptPlace(content, block, current.scrub);
+						if (written !== undefined) content = written;
+					}
+					prompted = true;
 				}
-				delivered = true;
+				const resections = sections !== target.sections;
+				if (content !== existing || resections) {
+					next ??= marked.slice();
+					next[at] = { ...target, content, ...(resections ? { sections } : {}) };
+				}
 			}
 		}
 
@@ -1271,9 +1361,9 @@ export default function leviathan(pi: ExtensionAPI) {
 				if (next === undefined && heldShape) {
 					// The transcript already holds the block, so this request delivers it: the scrub finishing
 					// path is told what is there, not what had to be written.
-					if (current.scrub) return finishScrub(s, ctx, current, messages, messages, delivered, true);
-					if (current.persona !== false || current.turnsSpec !== false) {
-						noteDelivery(s, ctx, current, delivered && !forced, true, false);
+					if (current.scrub) return finishScrub(s, ctx, current, messages, messages, delivered, prompted, true);
+					if (current.persona !== false || current.cotprompt || current.turnsSpec !== false) {
+						noteDelivery(s, ctx, current, delivered && !forced, prompted && !forced, true, false);
 					} else {
 						forgetDelivery(s);
 					}
@@ -1298,7 +1388,7 @@ export default function leviathan(pi: ExtensionAPI) {
 		// withheld block is gone from `marked` too, so a persona that cannot be delivered still leaves the
 		// request without it rather than falling back to the history that carried it.
 		const base = next ?? (withheld ? marked : messages);
-		return finishScrub(s, ctx, current, base, messages, delivered && !forced, injected, alignedWithInput);
+		return finishScrub(s, ctx, current, base, messages, delivered && !forced, prompted && !forced, injected, alignedWithInput);
 	});
 }
 
