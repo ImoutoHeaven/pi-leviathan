@@ -13,7 +13,7 @@
  * them.
  */
 
-import { sessionSettings } from "./config.js";
+import { INHERITS, sessionSettings } from "./config.js";
 
 export const ENV_NAME = "PI_LEVIATHAN";
 
@@ -67,23 +67,16 @@ function tuple(key) {
 	return JSON.stringify(pair) === key ? pair : null;
 }
 
-/** The payload for `value`, or null when the process holds no decision. An empty settings object
- * writes no `s`, so a session that set nothing publishes the bytes it always published. */
+/** Send resolved scope separately from explicit settings so children can use another config. */
 export function encode(value, pid) {
 	if (!value) return null;
-	const out = { k: value.key, p: pid };
+	const out = { k: value.key, p: pid, i: value.scope };
 	const settings = value.settings && typeof value.settings === "object" ? value.settings : null;
 	if (settings && Object.keys(settings).length) out.s = { ...settings };
 	return JSON.stringify(out);
 }
 
-/**
- * Parse a value, or null when it is malformed or came from outside this process tree. `self`
- * marks a value this process wrote, which survives its own next session.
- *
- * The settings travel with the answer: an absent `s` is an empty set, and a malformed one rejects the
- * whole payload, because a half-applied answer would publish a decision nobody wrote.
- */
+/** Reject invalid or inconsistent scope snapshots before applying inherited settings. */
 export function decode(raw, { ppid, pid }) {
 	if (!raw) return null;
 	let data;
@@ -95,9 +88,11 @@ export function decode(raw, { ppid, pid }) {
 	if (!data || typeof data !== "object") return null;
 	if (!isModelKey(data.k)) return null;
 	if (data.p !== ppid && data.p !== pid) return null;
+	if (!INHERITS.includes(data.i)) return null;
 	const read = sessionSettings(data.s === undefined ? {} : data.s);
 	if (read.error) return null;
-	return { key: data.k, self: data.p === pid, settings: read.settings };
+	if (read.settings.inherit !== undefined && read.settings.inherit !== data.i) return null;
+	return { key: data.k, self: data.p === pid, scope: data.i, settings: read.settings };
 }
 
 /** Write the process mirror: the decision, or nothing at all. */

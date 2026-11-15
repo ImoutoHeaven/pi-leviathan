@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
-import { dirname, join, relative, resolve } from "node:path";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import fs from "node:fs";
+import { createRequire, syncBuiltinESMExports } from "node:module";
+import { spawnSync } from "node:child_process";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import def from "./index.ts";
@@ -423,6 +425,12 @@ console.log("ok slot shapes");
 	assert.match(parseConfig(JSON.stringify({ inherit: "yes" }), "/cfg").error, /inherit must be/);
 	assert.match(parseConfig(JSON.stringify({ default: "on" }), "/cfg").error, /default is not an object/);
 	assert.match(parseConfig(JSON.stringify({ rules: {} }), "/cfg").error, /rules must be an array/);
+	// Only missing keys take defaults; explicit null must fail validation.
+	assert.match(parseConfig(JSON.stringify({ default: null }), "/cfg").error, /default is not an object/);
+	assert.match(parseConfig(JSON.stringify({ inherit: null }), "/cfg").error, /inherit must be/);
+	assert.match(parseConfig(JSON.stringify({ rules: null }), "/cfg").error, /rules must be an array/);
+	assert.equal(parseConfig(JSON.stringify({ rules: null, default: { gate: true } }), "/cfg").config, undefined, "a spelled null rejects the whole file");
+	assert.equal(parseConfig(JSON.stringify({ default: { gate: true } }), "/cfg").config.default.gate, true, "an absent key still takes the default");
 	assert.match(parseConfig("{", "/cfg").error, /invalid JSON/);
 	assert.match(parseConfig("[]", "/cfg").error, /not an object/);
 }
@@ -540,9 +548,12 @@ console.log("ok config path");
 	const pid = process.pid;
 	const ppid = process.ppid;
 	const AB = modelKey({ provider: "A", id: "B" });
-	assert.deepEqual(decode(encode({ key: AB }, ppid), { ppid, pid }), { key: AB, self: false, settings: {} });
-	assert.deepEqual(decode(encode({ key: "*" }, pid), { ppid, pid }), { key: "*", self: true, settings: {} });
-	assert.equal(decode(encode({ key: AB }, pid + 1), { ppid, pid }), null, "a foreign publisher is rejected");
+	assert.deepEqual(decode(encode({ key: AB, scope: "keyed" }, ppid), { ppid, pid }), { key: AB, self: false, scope: "keyed", settings: {} });
+	assert.deepEqual(decode(encode({ key: "*", scope: "tree" }, pid), { ppid, pid }), { key: "*", self: true, scope: "tree", settings: {} });
+	assert.equal(decode(encode({ key: AB, scope: "keyed" }, pid + 1), { ppid, pid }), null, "a foreign publisher is rejected");
+	// Every value this file writes carries the scope it resolved, so a value without one names no decision.
+	assert.equal(decode(encode({ key: AB }, ppid), { ppid, pid }), null, "a payload without a scope is rejected");
+	assert.equal(decode(`{"k":${JSON.stringify(AB)},"p":${ppid},"i":"nope"}`, { ppid, pid }), null, "and so is one whose scope is not one of the three");
 	assert.equal(decode(`on@${AB}`, { ppid, pid }), null, "a bare token is not the payload");
 	assert.equal(decode(`{"m":"maybe"}`, { ppid, pid }), null, "a payload with no key is rejected");
 	assert.equal(decode(`{"k":"","p":${pid}}`, { ppid, pid }), null);
@@ -565,16 +576,21 @@ console.log("ok config path");
 		`["A","B\\u0041"]`,
 		`["A\\u0042","B"]`,
 	]) {
-		assert.equal(decode(`{"k":${JSON.stringify(foreign)},"p":${pid}}`, { ppid, pid }), null, `a key that is not a tuple is rejected: ${JSON.stringify(foreign)}`);
+		assert.equal(decode(`{"k":${JSON.stringify(foreign)},"p":${pid},"i":"keyed"}`, { ppid, pid }), null, `a key that is not a tuple is rejected: ${JSON.stringify(foreign)}`);
 	}
 	// A slot travels as its own value, and one that does not validate rejects the whole payload.
-	const carried = decode(encode({ key: "*", settings: { persona: "/abs/p.md", turns: false, forge: true, transcribe: "strict", gate: true, cot: "text:analysis" } }, pid), { ppid, pid });
+	const carried = decode(encode({ key: "*", scope: "keyed", settings: { persona: "/abs/p.md", turns: false, forge: true, transcribe: "strict", gate: true, cot: "text:analysis" } }, pid), { ppid, pid });
 	assert.deepEqual(carried.settings, { persona: "/abs/p.md", turns: false, forge: true, transcribe: "strict", gate: true, cot: "text:analysis" });
-	assert.equal(decode(`{"k":"*","p":${pid},"s":{"forge":{"maxChars":1200}}}`, { ppid, pid }), null, "a legacy object slot rejects the payload");
-	assert.equal(decode(`{"k":"*","p":${pid},"s":{"mode":"on"}}`, { ppid, pid }), null, "and so does a key the record does not have");
+	assert.equal(decode(`{"k":"*","p":${pid},"i":"keyed","s":{"forge":{"maxChars":1200}}}`, { ppid, pid }), null, "a legacy object slot rejects the payload");
+	assert.equal(decode(`{"k":"*","p":${pid},"i":"keyed","s":{"mode":"on"}}`, { ppid, pid }), null, "and so does a key the record does not have");
+	// A snapshot whose own scope setting disagrees with the scope it resolved would widen or narrow the
+	// tree against the publisher's decision, so the whole payload is rejected in either direction.
+	assert.equal(decode(`{"k":"*","p":${pid},"i":"tree","s":{"inherit":"keyed"}}`, { ppid, pid }), null, "a scope setting below the resolved scope is rejected");
+	assert.equal(decode(`{"k":"*","p":${pid},"i":"none","s":{"inherit":"tree","gate":true}}`, { ppid, pid }), null, "and one above it too");
+	assert.deepEqual(decode(`{"k":"*","p":${pid},"i":"tree","s":{"inherit":"tree"}}`, { ppid, pid }).settings, { inherit: "tree" }, "an agreeing one is read");
 	const env = { [ENV_NAME]: "junk" };
-	publish(env, { key: "*" }, pid);
-	assert.deepEqual(JSON.parse(env[ENV_NAME]), { k: "*", p: pid });
+	publish(env, { key: "*", scope: "tree" }, pid);
+	assert.deepEqual(JSON.parse(env[ENV_NAME]), { k: "*", p: pid, i: "tree" }, "the scope always travels, beside the settings");
 	publish(env, null, pid);
 	assert.equal(ENV_NAME in env, false, "no decision removes the variable");
 	assert.equal(applies({ key: "*" }, AB), true);
@@ -618,7 +634,7 @@ console.log("ok config path");
 	for (const [key, shipped] of [["persona", DEFAULT_PROMPT], ["turns", DEFAULT_TURNS]]) {
 		assert.deepEqual(sessionSettings({ [key]: shipped }), { settings: { [key]: shipped } }, `${shipped} stays the shipped name`);
 		assert.deepEqual(sessionSettings({ [key]: true }), { settings: { [key]: shipped } }, "and so does `true`");
-		const round = decode(encode({ key: "*", settings: { [key]: shipped } }, pid), { ppid, pid });
+		const round = decode(encode({ key: "*", scope: "keyed", settings: { [key]: shipped } }, pid), { ppid, pid });
 		assert.equal(round.settings[key], shipped, `${shipped} survives the channel`);
 		// A path that is not the shipped name is still taken from the session's cwd, because a command
 		// line names what the user can see.
@@ -694,6 +710,30 @@ console.log("ok channel");
 	bad("- user: a\n- assistant: {}\n", /needs text or a call/);
 	bad("- user: a\n- assistant: {call: {name: ''}}\n- result: r\n", /needs a name/);
 	bad("- user: a\n- assistant: {call: {name: g, arguments: [1]}}\n- result: r\n", /arguments must be a mapping/);
+	// A call's arguments are what the request carries, so only a JSON value set is accepted. A missing
+	// field takes `{}`; a written one, `null` included, has to be a mapping of JSON values.
+	bad("- user: a\n- assistant:\n    call:\n      name: g\n      arguments:\n- result: r\n", /arguments must be a mapping/);
+	bad("- user: a\n- assistant: {call: {name: g, arguments: null}}\n- result: r\n", /arguments must be a mapping/);
+	bad("- user: a\n- assistant:\n    call:\n      name: g\n      arguments: &args { loop: *args }\n- result: r\n", /JSON values/);
+	bad("- user: a\n- assistant: {call: {name: g, arguments: {n: .nan}}}\n- result: r\n", /JSON values/);
+	bad("- user: a\n- assistant: {call: {name: g, arguments: {n: .inf}}}\n- result: r\n", /JSON values/);
+	bad("- user: a\n- assistant:\n    call:\n      name: g\n      arguments: { loop: &items [*items] }\n- result: r\n", /JSON values/);
+	bad("- user: a\n- assistant:\n    call:\n      name: g\n      arguments: !!set {a, b}\n- result: r\n", /JSON values/);
+	// A tag that builds a Buffer is not a JSON value either. A plain `2026-01-02` is a string under this
+	// schema, so it stays legal.
+	bad("- user: a\n- assistant:\n    call:\n      name: g\n      arguments: {bin: !!binary aGk=}\n- result: r\n", /JSON values/);
+	assert.equal(parseTurns("- user: a\n- assistant: {call: {name: g, arguments: {nested: null}}}\n- result: r\n").error, undefined, "a nested null is JSON");
+	// One walk may hold the same node twice: a DAG is not a cycle.
+	assert.deepEqual(
+		parseTurns("- user: a\n- assistant:\n    call:\n      name: g\n      arguments: {left: &item {value: 1}, right: *item}\n- result: r\n").specs?.[1].call.arguments,
+		{ left: { value: 1 }, right: { value: 1 } },
+		"a repeated node inside one argument set stays legal",
+	);
+	assert.deepEqual(
+		parseTurns("- user: a\n- assistant:\n    call:\n      name: g\n      arguments: &shared {x: 1}\n- result: r\n- user: b\n- assistant:\n    call:\n      name: g\n      arguments: *shared\n- result: r\n").specs?.[1].call.arguments,
+		{ x: 1 },
+		"a shared alias that is not a cycle stays legal",
+	);
 	// A second `call` can only be written as a duplicate key, which the parser rejects.
 	bad("- user: a\n- assistant:\n    call: {name: g}\n    call: {name: h}\n- result: r\n", /unique/);
 	bad("hello\n", /not a sequence/);
@@ -812,6 +852,21 @@ const textOfOne = (out) => {
 	assert.equal(tool[3].role, "assistant", "then the reply the cot belongs to");
 	assert.equal(tool[3].content[0].text, "ok", "and the reply carries no fence of its own");
 	assert.deepEqual(toMessages(specs, { ...options, cot: TOOL_THINK }), tool, "the pair is pure like the fence");
+	// Each render owns its call arguments: a request hook that edits a call in place must not change the
+	// parsed spec or the next render of the same file.
+	{
+		const shared = [{ role: "user", text: "q" }, { role: "assistant", cot: "", text: "a", call: { name: "gate", arguments: { options: { trace: "original" } } } }, { role: "toolResult", name: "gate", text: "r" }];
+		const first = toMessages(shared, { ...options, cot: TEXT_THINK });
+		const call = first.find((message) => message.content.some((block) => block.type === "toolCall"));
+		call.content.find((block) => block.type === "toolCall").arguments.options.trace += "-wire";
+		assert.equal(shared[1].call.arguments.options.trace, "original", "the parsed spec keeps its own value");
+		const second = toMessages(shared, { ...options, cot: TEXT_THINK });
+		assert.equal(
+			second.find((message) => message.content.some((block) => block.type === "toolCall")).content.find((block) => block.type === "toolCall").arguments.options.trace,
+			"original",
+			"and the next render starts from it",
+		);
+	}
 	// Two turns carrying the same cot get two ids, because a transcript may not hold one id twice.
 	const twins = toMessages(
 		[
@@ -2057,10 +2112,13 @@ const guardRun = (messages, model = LEVIATHAN) => guard({ type: "context_with_sy
 // (a) A session start takes a decision a parent wrote, re-stamps it, and removes anything else.
 {
 	const ctx = { model: LEVIATHAN, ui: ui() };
-	process.env[ENV_NAME] = encode({ key: "*", settings: { gate: false, persona: false } }, process.ppid);
+	process.env[ENV_NAME] = encode({ key: "*", scope: "keyed", settings: { gate: false, persona: false } }, process.ppid);
 	await start({ type: "session_start", reason: "startup" }, ctx);
 	const mirror = decode(process.env[ENV_NAME], { ppid: process.ppid, pid: process.pid });
-	assert.deepEqual(mirror?.settings, { gate: false, persona: false }, "an inherited answer survives");
+	// The slots stay what the parent set. The scope it resolved travels beside them, so a child whose own
+	// file says `none` still reads it and folds it into the settings this process holds.
+	assert.deepEqual(mirror?.settings, { gate: false, persona: false, inherit: "keyed" }, "an inherited answer survives, with the scope the parent resolved");
+	assert.equal(mirror?.scope, "keyed", "and the scope is published again");
 	assert.equal(mirror?.self, true, "and is re-stamped with this process");
 	activeTools = ["read", "bash"];
 	await run(LEVIATHAN);
@@ -2073,12 +2131,14 @@ const guardRun = (messages, model = LEVIATHAN) => guard({ type: "context_with_sy
 	assert.equal(JSON.parse(process.env[ENV_NAME]).p, process.pid, "with this process as its publisher");
 
 	writeConfig([], { inherit: "none" });
-	process.env[ENV_NAME] = encode({ key: "*", settings: { persona: true } }, process.ppid);
+	// A parent that resolved `none` publishes nothing, so this session has nothing to take and nothing to
+	// hand on.
+	process.env[ENV_NAME] = encode({ key: "*", scope: "none" }, process.ppid);
 	await start({ type: "session_start", reason: "startup" }, ctx);
-	assert.equal(process.env[ENV_NAME], undefined, "a tree that does not inherit publishes nothing");
+	assert.equal(process.env[ENV_NAME], undefined, "a parent that does not inherit hands nothing down, and neither does this file");
 	writeConfig([{ provider: "CLIProxy-Chat", model: "deepseek-*", persona: true, gate: true, forge: true }]);
 	// Leave a model-keyed answer behind, so the blocks below see one leviathan model and one normal.
-	process.env[ENV_NAME] = encode({ key: modelKey(LEVIATHAN), settings: { persona: true, gate: true } }, process.ppid);
+	process.env[ENV_NAME] = encode({ key: modelKey(LEVIATHAN), scope: "keyed", settings: { persona: true, gate: true } }, process.ppid);
 	await start({ type: "session_start", reason: "startup" }, ctx);
 }
 console.log("ok session_start");
@@ -2606,6 +2666,143 @@ console.log("ok shipped turns injected by default");
 }
 console.log("ok turns injection");
 
+// A request whose system message arrives late still numbers one history: the leading system message is
+// put first before `beat` counts, so the first pass is the fixed point and the seed never takes a turn.
+{
+	const model = { provider: "p", api: "fixture", id: "m" };
+	const custom = join(tempDir, "order-persona.md");
+	const seed = join(tempDir, "order-seed.yml");
+	const blockedSeed = join(tempDir, "order-blocked.yml");
+	writeFileSync(custom, "CUSTOM");
+	writeFileSync(seed, "- user: seed-user\n- assistant: seed-reply\n");
+	writeFileSync(blockedSeed, "- user: seed-user\n- assistant:\n    call: {name: write, arguments: {path: x}}\n- result: OK\n");
+	const dctx = (uiNote) => ({ model, ui: uiNote ?? ui() });
+	const turnOf = (text) => ({ role: "user", content: [{ type: "text", text }], timestamp: 0 });
+	const reply = { role: "assistant", provider: model.provider, api: model.api, model: model.id, usage: {}, stopReason: "stop", timestamp: 1, content: [{ type: "text", text: "olderreply" }] };
+	const lateSystem = (head) => [turnOf("olderq"), reply, { role: "system", content: head, timestamp: 2 }, turnOf("latest")];
+	const older = (messages) => messages.find((message) => message.role === "assistant" && message.content?.some((block) => String(block.text ?? "").includes("olderreply")))?.content.find((block) => block.type === "text")?.text;
+	const ids = (messages) => messages.flatMap((message) => message.content ?? []).filter((block) => block.type === "toolCall" && block.name === "think").map((block) => block.id);
+	const pass = async (slots, messages, options = {}) => {
+		writeConfig([{ provider: "p", model: "m", ...slots }]);
+		const ctx = dctx(options.ui);
+		await before({ systemPromptOptions: { sections: {}, ...options.before } }, ctx);
+		return guard({ type: "context_with_system", messages }, ctx)?.messages ?? messages;
+	};
+	for (const [job, slots] of [
+		["persona", { persona: custom }],
+		["turns", { turns: seed }],
+	]) {
+		const input = lateSystem("BASE");
+		const snapshot = structuredClone(input);
+		const first = await pass({ ...slots, beat: true }, input);
+		assert.deepEqual(input, snapshot, `${job}: the source is untouched`);
+		assert.equal(first[0].role, "system", `${job}: the head leads the request`);
+		assert.match(older(first) ?? "", /\[turn 2\]$/, `${job}: the seed never takes a turn`);
+		assert.deepEqual(await pass({ ...slots, beat: true }, structuredClone(first)), first, `${job}: the first pass is the fixed point`);
+		const grown = await pass({ ...slots, beat: true }, [...input, turnOf("append"), { ...reply, timestamp: 5, content: [{ type: "text", text: "laterreply" }] }]);
+		assert.deepEqual(grown.slice(0, first.length), first, `${job}: an appending turn keeps the prefix`);
+		const off = await pass({ ...slots, beat: false }, lateSystem("BASE"));
+		assert.equal(older(off), "olderreply", `${job}: beat off leaves the reply literal`);
+		const literal = await pass({ ...slots, beat: false }, [turnOf("olderq"), { ...reply, content: [{ type: "text", text: "olderreply\n[turn 42]" }] }, { role: "system", content: "BASE", timestamp: 2 }, turnOf("latest")]);
+		assert.equal(older(literal), "olderreply\n[turn 42]", `${job}: beat off keeps a literal marker`);
+		const foreignTurn = (text, stamp) => ({ role: "assistant", provider: stamp.provider, api: stamp.api, model: stamp.model, usage: {}, stopReason: "stop", timestamp: 1, content: [{ type: "thinking", thinking: "TRACE", thinkingSignature: "reasoning_content" }, { type: "text", text }] });
+		const other = { provider: "other", api: model.api, model: "other" };
+		const own = { provider: model.provider, api: model.api, model: model.id };
+		const textOf = (messages) => messages.flatMap((message) => message.content ?? []).filter((block) => block.type === "text").map((block) => block.text).join("\n");
+		const delivered = (messages, kind) =>
+			kind === "persona"
+				? JSON.stringify(messages).includes("CUSTOM")
+				: messages.some((message) => message.role === "user" && message.content?.[0]?.text === "seed-user");
+		for (const [writer, writerSlots, stamp] of [
+			["forge", { forge: true }, other],
+			["transcribe", { transcribe: true, forge: false }, own],
+		]) {
+			for (const cot of ["toolcall:think", "text:think"]) {
+				const source = [turnOf("olderq"), foreignTurn("olderreply", stamp), { role: "system", content: "BASE", timestamp: 2 }, turnOf("latest")];
+				const on = await pass({ ...slots, ...writerSlots, beat: true, cot }, structuredClone(source));
+				const bare = await pass({ ...slots, ...writerSlots, beat: false, cot }, structuredClone(source));
+				for (const [state, messages] of [["beat on", on], ["beat off", bare]]) {
+					assert.equal(messages[0].role, "system", `${job}/${writer}/${cot}/${state}: the head leads the request`);
+					assert.equal(delivered(messages, job), true, `${job}/${writer}/${cot}/${state}: the slot is still delivered`);
+				}
+				if (cot === "text:think") {
+					assert.equal(textOf(on).includes("TRACE"), true, `${job}/${writer}/text:think: the reasoning is written with beat on`);
+					assert.equal(textOf(bare).includes("TRACE"), true, `${job}/${writer}/text:think: and with beat off`);
+				} else {
+					// The id is the writer's seed, so neither the layout nor the stamp may move it.
+					assert.deepEqual(ids(on), ids(bare), `${job}/${writer}/toolcall: beat does not move a cot id`);
+					// The writer-only base holds the same seed, so a layout must not renumber the call.
+					const base = await pass({ persona: false, turns: false, ...writerSlots, beat: true, cot }, structuredClone(source));
+					assert.ok(ids(base).length > 0, `${job}/${writer}: the cot call is written without a layout slot`);
+					assert.deepEqual(ids(on), ids(base), `${job}/${writer}: the layout does not move the cot seed`);
+					assert.deepEqual(ids(bare), ids(base), `${job}/${writer}: and neither does the beat stamp`);
+				}
+			}
+		}
+	}
+	// A held block in either layout is normalised on the same path, and the caller's array stays its own;
+	// with no writer of its own the commit cannot ride on another change, which is the case `beat` masks.
+	{
+		for (const beat of [false, true]) {
+			const held = await pass({ turns: seed, forge: false, transcribe: false, beat }, lateSystem("BASE"));
+			for (const headIndex of [4, 2]) {
+				const rendered = structuredClone(held);
+				const [head0] = rendered.splice(0, 1);
+				if (headIndex === 4) rendered.push(head0);
+				else rendered.splice(headIndex, 0, head0);
+				const snapshot = structuredClone(rendered);
+				const out = await pass({ turns: seed, forge: false, transcribe: false, beat }, rendered);
+				assert.equal(out[0].role, "system", `a held block at ${headIndex} is normalised (beat ${beat})`);
+				assert.equal(out.filter((message) => message.role === "user" && message.content?.[0]?.text === "seed-user").length, 1, "and the block is still one copy");
+				assert.deepEqual(rendered, snapshot, "while the caller's array is untouched");
+			}
+		}
+	}
+	// A request this extension cannot deliver is not hoisted for a slot that cannot use it, and the
+	// numbering settles on the first pass.
+	for (const [label, slots, input, before_] of [
+		["disabled", {}, lateSystem("BASE"), undefined],
+		["missing persona", { persona: join(tempDir, "order-missing.md") }, lateSystem("BASE"), undefined],
+		["unsupported head", { persona: custom }, [turnOf("olderq"), reply, { role: "system", content: [{ type: "image", data: "x", mimeType: "image/png" }], timestamp: 2 }, turnOf("latest")], undefined],
+		["missing turns", { turns: join(tempDir, "order-missing.yml") }, lateSystem("BASE"), undefined],
+		["blocked turns", { turns: blockedSeed }, lateSystem("BASE"), undefined],
+		["forced", { persona: custom }, lateSystem("BASE"), { forceSystemPrompt: "FORCED" }],
+		["forced turns", { turns: seed }, lateSystem("BASE"), { forceSystemPrompt: "FORCED" }],
+	]) {
+		const out = await pass({ ...slots, beat: true }, input, before_ ? { before: before_ } : {});
+		assert.equal(out[0].role, "user", `${label}: nothing is hoisted`);
+		assert.equal(JSON.stringify(out).includes("CUSTOM"), false, `${label}: no persona text is written`);
+		assert.equal(out.filter((message) => message.content?.[0]?.text === "seed-user").length, 0, `${label}: no fabricated block is spliced`);
+		assert.deepEqual(await pass({ ...slots, beat: true }, structuredClone(out), before_ ? { before: before_ } : {}), out, `${label}: the numbering settles on the first pass`);
+	}
+	writeConfig([{ provider: "CLIProxy-Chat", model: "deepseek-*", persona: true, gate: true, forge: true }]);
+	await commands.get("leviathan").handler("reset", { model: LEVIATHAN, ui: ui() });
+	await run(LEVIATHAN);
+}
+console.log("ok a late system message is numbered once");
+
+// A request hook may edit a call in place. Each render owns its arguments, so the edit stays with that
+// request and the next render of the same file starts from the parsed spec again.
+{
+	const shared = join(tempDir, "shared-args.yml");
+	writeFileSync(shared, "- user: q\n- assistant:\n    call:\n      name: read\n      arguments:\n        options:\n          trace: original\n- result: ok\n");
+	turnsConfig({ turns: shared });
+	await run(LEVIATHAN);
+	const callOf = (messages) =>
+		messages.flatMap((message) => (message.content ?? [])).find((block) => block.type === "toolCall");
+	const first = guardRun([head(""), turn]);
+	callOf(first.messages).arguments.options.trace += "-wire";
+	assert.equal(loadTurns(shared).specs[1].call.arguments.options.trace, "original", "the parsed spec keeps its own value");
+	const second = guardRun([head(""), turn]);
+	assert.equal(callOf(second.messages).arguments.options.trace, "original", "the next request renders the file's value");
+	const third = guardRun([head(""), turn]);
+	assert.equal(JSON.stringify(callOf(third.messages).arguments), JSON.stringify(callOf(second.messages).arguments), "and two requests in a row agree");
+	writeFileSync(turnFile, "- user: |\n    first\n- assistant: |\n    ok\n");
+	turnsConfig();
+	await run(LEVIATHAN);
+}
+console.log("ok call arguments are owned by each render");
+
 // A post-compaction head is the captured system message followed by a `compactionSummary` message,
 // and the run-start prompt patch is unshifted ahead of both, so the block lands after the two system
 // messages and before the summary.
@@ -2758,8 +2955,11 @@ console.log("ok a session tag is not fenced twice");
 	await run(LEVIATHAN);
 	const u = ui();
 	await before({ systemPromptOptions: { sections: {}, forceSystemPrompt: "FORCED" } }, { model: LEVIATHAN, ui: u });
-	const result = guard({ type: "context_with_system", messages: [head("", { [PREAMBLE]: STOCK_PREAMBLE }), turn] }, { model: LEVIATHAN, ui: u });
-	assert.equal(result.messages.length, 2, "a forced prompt carries no fabricated block");
+	const source = [head("", { [PREAMBLE]: STOCK_PREAMBLE }), turn];
+	const snapshot = structuredClone(source);
+	const result = guard({ type: "context_with_system", messages: source }, { model: LEVIATHAN, ui: u })?.messages ?? source;
+	assert.equal(result.length, 2, "a forced prompt carries no fabricated block");
+	assert.deepEqual(source, snapshot, "and the request this cannot deliver is left exactly as it arrived");
 	assert.ok(u.notes.some(([type, text]) => type === "warning" && /is not injected/.test(text)), "and the skip is reported");
 	assert.equal(statusOf(lastStatus(u)).lost, true, "a forced prompt shows as undelivered");
 }
@@ -2778,8 +2978,11 @@ console.log("ok turns forced prompt");
 	assert.equal(ev.systemPromptOptions.forceSystemPrompt, undefined, "this handler forces nothing");
 	// The handler loaded after this one returns { systemPrompt }, which pi writes onto this object.
 	ev.systemPromptOptions.forceSystemPrompt = "FORCED LATE";
-	const result = guard({ type: "context_with_system", messages: [head("", { [PREAMBLE]: STOCK_PREAMBLE }), turn] }, { model: LEVIATHAN, ui: u });
-	assert.equal(result.messages.length, 2, "a late force carries no fabricated block");
+	const source = [head("", { [PREAMBLE]: STOCK_PREAMBLE }), turn];
+	const snapshot = structuredClone(source);
+	const result = guard({ type: "context_with_system", messages: source }, { model: LEVIATHAN, ui: u })?.messages ?? source;
+	assert.equal(result.length, 2, "a late force carries no fabricated block");
+	assert.deepEqual(source, snapshot, "and leaves the request as it arrived");
 	assert.ok(u.notes.some(([type, text]) => type === "warning" && /replaced the system prompt/.test(text)), "the text is reported undelivered");
 	assert.equal(statusOf(lastStatus(u)).lost, true, "and the run shows as undelivered");
 	// The next run without a force recovers, so the record is not sticky.
@@ -3019,6 +3222,91 @@ console.log("ok turns are byte-identical");
 }
 console.log("ok commands");
 
+// A path typed on the command line may be quoted to hold its spaces. One layer of quotes comes off
+// before the path is resolved, so the value is the path and not a string that starts with a quote; a
+// quote that does not close is a command that refuses and leaves the slot where it was.
+{
+	const command = commands.get("leviathan");
+	const ctx = { model: LEVIATHAN, ui: ui() };
+	const dir = mkdtempSync(join(tmpdir(), "pi-leviathan-quoted-"));
+	const plain = join(dir, "prompt1.md");
+	const spaced = join(dir, "a file with space.yml");
+	const scrubbed = join(dir, "scrub me.yml");
+	writeFileSync(plain, "QUOTED");
+	writeFileSync(spaced, "- user: q\n");
+	writeFileSync(scrubbed, "rules: []\n");
+	// A panel row is the slot's value, then `(session)` and the layer that answered it.
+	const row = async (slot) => {
+		await command.handler("", ctx);
+		const line = new RegExp(`^${slot}\\s+(.*)$`, "m").exec(ctx.ui.notes.at(-1)[1])?.[1] ?? "";
+		return line.replace(/\s+\(session\)/, "").replace(/\s{2,}\S+$/, "");
+	};
+	try {
+		await command.handler("reset", ctx);
+		await command.handler('persona "prompt1.md"', ctx);
+		assert.equal(await row("persona"), join(process.cwd(), "prompt1.md"), "a quoted relative path resolves from the session cwd");
+		await command.handler(`persona "${plain}"`, ctx);
+		assert.equal(await row("persona"), plain, "a quoted absolute path is taken as written");
+		if (process.platform === "win32") {
+			await command.handler('persona "C:\\Users\\Eden\\.pi\\agent\\prompt1.md"', ctx);
+			assert.equal(await row("persona"), "C:\\Users\\Eden\\.pi\\agent\\prompt1.md", "a quoted Windows path keeps its separator");
+		}
+		await command.handler(`turns "${spaced}"`, ctx);
+		assert.equal(await row("turns"), spaced, "a quoted path keeps its spaces");
+		await command.handler(`scrub '${scrubbed}'`, ctx);
+		assert.equal(await row("scrub"), scrubbed, "single quotes are a pair too");
+		await command.handler(`persona ${plain}`, ctx);
+		assert.equal(await row("persona"), plain, "an unquoted path is the path");
+		await command.handler("persona on", ctx);
+		assert.equal(ctx.ui.notes.at(-1)[1], "persona on", "the on keyword still means the shipped file");
+		await command.handler(`persona "${plain}"`, ctx);
+		const kept = await row("persona");
+		await command.handler('persona "prompt1.md', ctx);
+		assert.equal(ctx.ui.notes.at(-1)[0], "error", "an unclosed quote is a refused command");
+		assert.match(ctx.ui.notes.at(-1)[1], /does not close/);
+		await command.handler(`persona "${plain}" tail`, ctx);
+		assert.equal(ctx.ui.notes.at(-1)[0], "error", "a value after the closing quote is refused too");
+		assert.equal(await row("persona"), kept, "and the slot keeps what it had");
+		assert.equal(parseConfig(JSON.stringify({ default: { persona: '"a b.md"' } }), "/cfg").config.default.persona, '"a b.md"', "a config path keeps its quotes");
+		assert.equal(parseConfig(JSON.stringify({ rules: [{ model: "m", turns: '"t.yml"' }] }), "/cfg").config.rules[0].turns, '"t.yml"', "and a rule's path does too");
+		// A path keeps its bytes: a trailing space is part of the name, and only the command's own padding
+		// is dropped, so the three slots name the file the user typed whether it goes through a command, a
+		// stored setting or a config file.
+		for (const slot of ["persona", "turns", "scrub"]) {
+			const padded = `${dir}${sep}${slot} edge.md `;
+			assert.equal(settingFromCommand(slot, `"${padded}"`).value, padded, `${slot}: a quoted path keeps its trailing space`);
+			assert.equal(sessionSettings({ [slot]: padded }).settings[slot], padded, `${slot}: a stored path keeps it there too`);
+			assert.equal(parseConfig(JSON.stringify({ default: { [slot]: padded } }), dir).config.default[slot], padded, `${slot}: and so does a config file path`);
+		}
+		// A name that only looks like a shipped file is a path, not the package copy. A space on either end
+		// is a character of the name.
+		for (const slot of ["persona", "turns", "scrub"]) {
+			const shipped = slot === "persona" ? DEFAULT_PROMPT : slot === "turns" ? DEFAULT_TURNS : DEFAULT_SCRUB;
+			for (const lookalike of [`${shipped} `, ` ${shipped}`]) {
+				assert.equal(settingFromCommand(slot, `"${lookalike}"`).value, join(process.cwd(), lookalike), `${slot}: ${JSON.stringify(lookalike)} is a path, not the package copy`);
+				assert.equal(sessionSettings({ [slot]: lookalike }).settings[slot], join(process.cwd(), lookalike), `${slot}: and so is a stored ${JSON.stringify(lookalike)}`);
+			}
+			assert.equal(settingFromCommand(slot, "on").value, shipped, `${slot}: the keyword still names the package copy`);
+			assert.equal(settingFromCommand(slot, shipped).value, shipped, `${slot}: and so does the bare name`);
+		}
+		// Linux keeps a trailing space in a file name, so the resolved path must name the file that exists.
+		if (process.platform !== "win32") {
+			const edge = `${dir}${sep}edge persona.md `;
+			writeFileSync(edge, "EDGE");
+			const layout = { provider: LEVIATHAN.provider, model: LEVIATHAN.id, persona: edge, turns: false, forge: false, gate: false };
+			writeConfig([layout]);
+			await command.handler("reset", ctx);
+			await before({ systemPromptOptions: { sections: {} } }, { model: LEVIATHAN, ui: ui() });
+			assert.equal(guard({ type: "context_with_system", messages: [head(""), turn] }, { model: LEVIATHAN, ui: ui() })?.messages?.[0]?.content, "EDGE", "the file with a trailing space is the one delivered");
+		}
+		console.log("ok a quoted path command");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+		writeConfig([{ provider: "CLIProxy-Chat", model: "deepseek-*", persona: true, gate: true, forge: true }]);
+		await command.handler("reset", ctx);
+	}
+}
+
 // The panel reads the config as it is now, not as the last run left it.
 {
 	const command = commands.get("leviathan");
@@ -3156,6 +3444,92 @@ console.log("ok remember refuses a file it cannot read whole");
 }
 console.log("ok remember writes the whole record");
 
+// `remember` writes the file the config path really names: a symlink stays a symlink and its target
+// gets the bytes, the mode a file already has survives the atomic write, and a link whose target is
+// missing is refused instead of being replaced by a regular file. The filesystem owns these, so the
+// cases run wherever it has them.
+{
+	const command = commands.get("leviathan");
+	const ctx = { model: LEVIATHAN, ui: ui() };
+	const dir = mkdtempSync(join(tmpdir(), "pi-leviathan-remember-"));
+	const hadPath = process.env.PI_LEVIATHAN_CONFIG;
+	try {
+		const target = join(dir, "target.json");
+		const link = join(dir, "linked.json");
+		writeFileSync(target, JSON.stringify({ default: { gate: false }, rules: [] }));
+		chmodSync(target, 0o600);
+		let linked = true;
+		try {
+			symlinkSync(target, link);
+		} catch {
+			linked = false;
+		}
+		if (!linked) {
+			console.log("ok remember keeps the file it writes (no symlink on this filesystem)");
+		} else {
+			process.env.PI_LEVIATHAN_CONFIG = link;
+			await start({ type: "session_start", reason: "startup" }, ctx);
+			await command.handler("gate on", ctx);
+			await command.handler("remember", ctx);
+			assert.equal(lstatSync(link).isSymbolicLink(), true, "the link is still a link");
+			assert.equal(JSON.parse(readFileSync(target, "utf8")).rules[0].gate, true, "and the file it names carries the rule");
+			assert.equal((statSync(target).mode & 0o777).toString(8), "600", "the mode the file had survives the write");
+			// A dangling link is not a file the writer may create silently: it reports, and the link and
+			// everything beside it stay exactly as they were.
+			const missing = join(dir, "missing.json");
+			const dangling = join(dir, "dangling.json");
+			symlinkSync(missing, dangling);
+			process.env.PI_LEVIATHAN_CONFIG = dangling;
+			await start({ type: "session_start", reason: "startup" }, ctx);
+			await command.handler("gate on", ctx);
+			await command.handler("remember", ctx);
+			assert.equal(ctx.ui.notes.at(-1)[0], "error", "a link with no target is refused");
+			assert.match(ctx.ui.notes.at(-1)[1], /symlink whose target does not exist/);
+			assert.equal(lstatSync(dangling).isSymbolicLink(), true, "the dangling link is untouched");
+			assert.equal(existsSync(missing), false, "and no file appeared at its target");
+			assert.deepEqual(readdirSync(dir).sort(), ["dangling.json", "linked.json", "target.json"], "no staged file is left behind");
+			// A file planted at the staging name must not redirect the write: the staged file is created
+			// exclusively, so the link planted at the open is refused and the file it names keeps its bytes.
+			const sentinel = join(dir, "sentinel.txt");
+			const exclusive = join(dir, "exclusive.json");
+			const staged = `${exclusive}.${process.pid}.tmp`;
+			writeFileSync(sentinel, "SENTINEL");
+			writeFileSync(exclusive, JSON.stringify({ default: { gate: false }, rules: [] }));
+			process.env.PI_LEVIATHAN_CONFIG = exclusive;
+			await start({ type: "session_start", reason: "startup" }, ctx);
+			await command.handler("gate on", ctx);
+			const originalWrite = fs.writeFileSync;
+			let planted = false;
+			try {
+				fs.writeFileSync = function (path, data, options) {
+					if (path === staged && !planted) {
+						planted = true;
+						symlinkSync(sentinel, staged);
+					}
+					return originalWrite.call(fs, path, data, options);
+				};
+				syncBuiltinESMExports();
+				await command.handler("remember", ctx);
+			} finally {
+				fs.writeFileSync = originalWrite;
+				syncBuiltinESMExports();
+			}
+			assert.equal(planted, true, "the staging write was reached");
+			assert.equal(ctx.ui.notes.at(-1)[0], "error", "a planted staging file refuses the write");
+			assert.match(ctx.ui.notes.at(-1)[1], /EEXIST/);
+			assert.equal(readFileSync(sentinel, "utf8"), "SENTINEL", "and the file it points at keeps its bytes");
+			assert.equal(lstatSync(exclusive).isSymbolicLink(), false, "the config stays a regular file");
+			assert.equal(readFileSync(exclusive, "utf8"), JSON.stringify({ default: { gate: false }, rules: [] }), "with its bytes unchanged");
+			console.log("ok remember keeps a symlink, its mode, and refuses a dangling target");
+		}
+	} finally {
+		if (hadPath === undefined) delete process.env.PI_LEVIATHAN_CONFIG;
+		else process.env.PI_LEVIATHAN_CONFIG = hadPath;
+		rmSync(dir, { recursive: true, force: true });
+		await command.handler("reset", ctx);
+	}
+}
+
 // The panel fills in a width, so the last row has no padding of its own to trim.
 {
 	const command = commands.get("leviathan");
@@ -3187,6 +3561,56 @@ console.log("ok panel row per slot");
 	const text = u.notes.at(-1)[1];
 	assert.match(text, /deepseek-flash.*shadowed by 1/, "a rule the first one covers says so");
 	assert.doesNotMatch(text, /gpt-\*.*shadowed/, "a rule nothing covers does not");
+	// A witness character `earlier` spells itself cannot stand for `*`, in either selector: a literal prefix
+	// would look like it covers every model. The panel and the request are read together, since a shadow
+	// claim that disagrees with the rule the request used is the bug.
+	const panelRow = (note, index) => note.split("\n").find((line) => new RegExp(`^\\s+${index}\\s`).test(line)) ?? "";
+	const beatRow = (note) => note.split("\n").find((line) => /^beat\s/.test(line)) ?? "";
+	const probe = async (field, sentinel) => {
+		const earlier = { provider: "p", model: "plain", beat: false };
+		earlier[field] = `${sentinel}*`;
+		const later = { provider: "p", model: "plain", beat: true };
+		later[field] = "*";
+		writeConfig([earlier, later]);
+		const live = ui();
+		const ctx = { model: { provider: "p", id: "plain" }, ui: live };
+		await before({ systemPromptOptions: { sections: {} } }, ctx);
+		await command.handler("", ctx);
+		const note = live.notes.at(-1)[1];
+		const source = [head("BASE"), turn, { role: "assistant", provider: "p", api: "x", model: "plain", content: [{ type: "text", text: "reply" }], stopReason: "stop", timestamp: 1 }];
+		const snapshot = structuredClone(source);
+		const out = guard({ type: "context_with_system", messages: source }, ctx)?.messages ?? source;
+		assert.match(beatRow(note), /on\s+rule 2/, `${field}/${JSON.stringify(sentinel)}: rule 2 is the selected rule`);
+		assert.equal(out.at(-1).content[0].text, "reply\n[turn 2]", `${field}/${JSON.stringify(sentinel)}: the request really used rule 2`);
+		assert.doesNotMatch(panelRow(note, 2), /shadowed by 1/, `${field}/${JSON.stringify(sentinel)}: rule 2 is not reported as covered`);
+		assert.deepEqual(source, snapshot, `${field}/${JSON.stringify(sentinel)}: the source is untouched`);
+	};
+	for (const field of ["model", "provider"]) {
+		for (const sentinel of ["\uE000", "\uE000\uE001", "z"]) await probe(field, sentinel);
+	}
+	// A pattern whose every character is a distinct private-use code point still covers itself, so no
+	// sentinel choice can run out of characters.
+	{
+		const wide = Array.from({ length: 6400 }, (_, index) => String.fromCodePoint(0xe000 + index)).join("");
+		assert.equal(new Set(wide).size, 6400, "the fixture really spells the whole private-use range");
+		for (const field of ["model", "provider"]) {
+			writeConfig([
+				{ provider: "p", model: "plain", [field]: `${wide}*`, beat: false },
+				{ provider: "p", model: "plain", [field]: `${wide}*`, beat: true },
+			]);
+			await command.handler("", { model: { provider: "p", id: "plain" }, ui: u });
+			assert.match(u.notes.at(-1)[1], /shadowed by 1/, `a full private-use ${field} covers itself`);
+		}
+	}
+	// A real cover still says so, including one whose pattern lives in the private-use range.
+	for (const [earlier, later] of [["*", "pl*"], ["\uE000*", "\uE000x"], ["p*", "plain"]]) {
+		writeConfig([
+			{ provider: "p", model: earlier, beat: false },
+			{ provider: "p", model: later, beat: true },
+		]);
+		await command.handler("", { model: { provider: "p", id: "plain" }, ui: u });
+		assert.match(u.notes.at(-1)[1], /shadowed by 1/, `${JSON.stringify(earlier)} covers ${JSON.stringify(later)}`);
+	}
 	writeConfig([{ provider: "CLIProxy-Chat", model: "deepseek-*", persona: true, gate: true, forge: true }]);
 }
 console.log("ok panel names a shadowed rule");
@@ -3661,7 +4085,7 @@ console.log("ok a switched model is not governed by another model's answer");
 	const ctx = { model: NORMAL, ui: ui() };
 	for (const scope of ["tree", "keyed"]) {
 		writeConfig([], { inherit: "none" });
-		process.env[ENV_NAME] = encode({ key: scope === "tree" ? "*" : modelKey(NORMAL), settings: { inherit: scope, gate: true } }, process.ppid);
+		process.env[ENV_NAME] = encode({ key: scope === "tree" ? "*" : modelKey(NORMAL), scope, settings: { inherit: scope, gate: true } }, process.ppid);
 		activeTools = ["read", "bash"];
 		await start({ type: "session_start", reason: "startup" }, ctx);
 		await before({ systemPromptOptions: { sections: {} } }, { model: NORMAL, ui: ui() });
@@ -3669,7 +4093,7 @@ console.log("ok a switched model is not governed by another model's answer");
 	}
 	// A parent that chose `none` hands nothing down, whatever this file says.
 	writeConfig([], { inherit: "tree" });
-	process.env[ENV_NAME] = encode({ key: "*", settings: { inherit: "none", gate: true } }, process.ppid);
+	process.env[ENV_NAME] = encode({ key: "*", scope: "none", settings: { inherit: "none", gate: true } }, process.ppid);
 	activeTools = ["read", "bash"];
 	await start({ type: "session_start", reason: "startup" }, ctx);
 	await before({ systemPromptOptions: { sections: {} } }, { model: NORMAL, ui: ui() });
@@ -3680,6 +4104,47 @@ console.log("ok a switched model is not governed by another model's answer");
 	writeConfig([{ provider: "CLIProxy-Chat", model: "deepseek-*", persona: true, gate: true, forge: true }]);
 }
 console.log("ok a parent session's scope decides acceptance");
+
+// Exercise file-derived scope through the real publisher before applying it in a child.
+{
+	const ctx = { model: NORMAL, ui: ui() };
+	const own = () => {
+		const handlers = [];
+		const names = ["read", "bash"];
+		const ownCommands = new Map();
+		def({
+			on: (name, fn) => handlers.push([name, fn]),
+			registerTool: () => {},
+			registerCommand: (name, definition) => ownCommands.set(name, definition),
+			getActiveTools: () => [...names],
+			setActiveTools: (next) => {
+				names.length = 0;
+				names.push(...next);
+			},
+		});
+		return { active: names, command: ownCommands.get("leviathan"), start: handlers.find(([name]) => name === "session_start")[1] };
+	};
+	for (const scope of ["tree", "keyed"]) {
+		writeConfig([{ provider: "p", model: "m", persona: false, turns: false, forge: false, gate: false }], { inherit: scope });
+		delete process.env[ENV_NAME];
+		globalThis[Symbol.for("pi-leviathan.process-answer")] = null;
+		const parent = own();
+		const ctxA = { model: { provider: "p", id: "m" }, ui: ui() };
+		await parent.start({ type: "session_start", reason: "startup" }, ctxA);
+		await parent.command.handler("gate on", ctxA);
+		const published = JSON.parse(process.env[ENV_NAME]);
+		assert.equal(published.i, scope, `${scope}: the payload carries the scope the file answered`);
+		assert.equal("inherit" in (published.s ?? {}), false, `${scope}: and the settings carry only what the session set`);
+		writeConfig([], { inherit: "none" });
+		process.env[ENV_NAME] = JSON.stringify({ ...published, p: process.ppid });
+		const child = own();
+		await child.start({ type: "session_start", reason: "startup" }, { model: { provider: "p", id: "m" }, ui: ui() });
+		assert.equal(child.active.includes(GATE_TOOL), true, `${scope}: the child takes the parent's answer despite its own none`);
+	}
+	await commands.get("leviathan").handler("reset", ctx);
+	writeConfig([{ provider: "CLIProxy-Chat", model: "deepseek-*", persona: true, gate: true, forge: true }]);
+}
+console.log("ok the file's scope reaches a child");
 
 // The scope belongs to the answer, not to the model the request is on. A session that set `keyed` on
 // one model and then serves another keeps publishing `keyed`, so a later matching model still takes
@@ -3881,20 +4346,24 @@ console.log("ok a reloaded module keeps the process answer");
 	// The same rule applies to an answer taken from the parent at session start.
 	writeConfig([{ provider: "CLIProxy-Chat", model: "deepseek-*", persona: true, gate: true, forge: true }], { inherit: "tree" });
 	const OTHER = modelKey({ provider: "A", id: "B" });
-	process.env[ENV_NAME] = encode({ key: OTHER }, process.ppid);
+	process.env[ENV_NAME] = encode({ key: OTHER, scope: "tree" }, process.ppid);
 	await start({ type: "session_start", reason: "startup" }, {});
 	assert.equal(JSON.parse(process.env[ENV_NAME]).k, "*", "an inherited answer is republished for the whole tree");
 	writeConfig([{ provider: "CLIProxy-Chat", model: "deepseek-*", persona: true, gate: true, forge: true }], { inherit: "keyed" });
-	process.env[ENV_NAME] = encode({ key: OTHER }, process.ppid);
+	process.env[ENV_NAME] = encode({ key: OTHER, scope: "keyed" }, process.ppid);
 	await start({ type: "session_start", reason: "startup" }, {});
 	assert.equal(JSON.parse(process.env[ENV_NAME]).k, OTHER, "keyed republishes the inherited key");
 }
 console.log("ok inherit chooses the published key");
 
-// A tree answer narrows back when the config stops asking for the tree.
+// A tree answer a session handed down stays handed down: the file it came from no longer decides it,
+// because the answer travelled with the scope the parent resolved. The scope a *file* answers is read
+// again on every decision, which is what this block measures from a reset session.
 {
 	const command = commands.get("leviathan");
 	const ctx = { model: LEVIATHAN, ui: ui() };
+	await command.handler("reset", ctx);
+	delete process.env[ENV_NAME];
 	writeConfig([{ provider: "CLIProxy-Chat", model: "deepseek-*", persona: true, gate: true, forge: true }], { inherit: "tree" });
 	await start({ type: "session_start", reason: "startup" }, ctx);
 	await command.handler("gate on", ctx);
@@ -3909,16 +4378,17 @@ console.log("ok a keyed config narrows a tree answer");
 {
 	const ctx = { model: NORMAL, ui: ui() };
 	writeConfig([{ provider: "CLIProxy-Chat", model: "deepseek-*", persona: true, gate: true, forge: true }], { inherit: "tree" });
-	process.env[ENV_NAME] = encode({ key: modelKey(LEVIATHAN), settings: { persona: true, gate: true } }, process.ppid);
+	process.env[ENV_NAME] = encode({ key: modelKey(LEVIATHAN), scope: "tree", settings: { persona: true, gate: true } }, process.ppid);
 	await start({ type: "session_start", reason: "startup" }, ctx);
 	const u = ui();
 	await before({ systemPromptOptions: { sections: {} } }, { model: NORMAL, ui: u });
 	assert.equal(activeTools.includes(GATE_TOOL), true, "the tree answer covers another model in this process");
 	assert.equal(statusOf(lastStatus(u)).lost, false);
-	// The next run picks up the config going back to keyed, and narrows the channel with it.
+	// A scope a parent handed down is the parent's answer, so this file no longer narrows it: the run
+	// start republishes the tree scope the child took, not the file's keyed one.
 	writeConfig([{ provider: "CLIProxy-Chat", model: "deepseek-*", persona: true, gate: true, forge: true }], { inherit: "keyed" });
 	await before({ systemPromptOptions: { sections: {} } }, { model: NORMAL, ui: u });
-	assert.equal(JSON.parse(process.env[ENV_NAME]).k, modelKey(LEVIATHAN), "a run start narrows the channel back to the inherited key");
+	assert.equal(JSON.parse(process.env[ENV_NAME]).k, "*", "an inherited tree scope survives the file going back to keyed");
 	writeConfig([{ provider: "CLIProxy-Chat", model: "deepseek-*", persona: true, gate: true, forge: true }]);
 }
 console.log("ok a tree answer covers the process");
@@ -3927,7 +4397,7 @@ console.log("ok a tree answer covers the process");
 {
 	const ctx = { model: NORMAL, ui: ui() };
 	writeConfig([{ provider: "CLIProxy-Chat", model: "deepseek-*", persona: true, gate: true, forge: true }], { inherit: "keyed" });
-	process.env[ENV_NAME] = encode({ key: "*" }, process.ppid);
+	process.env[ENV_NAME] = encode({ key: "*", scope: "keyed" }, process.ppid);
 	await start({ type: "session_start", reason: "startup" }, ctx);
 	assert.equal(JSON.parse(process.env[ENV_NAME]).k, modelKey(NORMAL), "an inherited tree answer narrows to this model");
 	const u = ui();
@@ -4731,6 +5201,7 @@ console.log("ok example config");
 		["two rules with the same replacement text", { rules: [{ match: "ab", action: "replace", text: "zz" }, { match: "cd", action: "replace", text: "ZZ" }] }, /two rules/],
 		["two matches that differ only in case", { rules: [{ match: "NSFW", action: "first" }, { match: "nsfw", action: "replace", text: "zz" }] }, /differ only in case/],
 		["a scope outside the set", { scope: "all", rules: [] }, /scope must be/],
+		["a scope written as null", { scope: null, rules: [{ match: "alpha", action: "first" }] }, /scope must be/],
 		["a key the file does not take", { scope: "system", rules: [], extra: 1 }, /not a scrub key/],
 	]) {
 		const bad = parseScrub(JSON.stringify(document));
@@ -5584,6 +6055,70 @@ console.log("ok an undeliverable persona does not resurrect a withheld block");
 	await command.handler("reset", { model: LEVIATHAN, ui: ui() });
 }
 console.log("ok a cot availability change re-renders the owned block once");
+
+// A turn Pi drops (error/aborted) is not one anything can be written for: the host filters those
+// messages before a request leaves, so a pair written for one would outlive the turn it describes.
+{
+	const api = join(dirname(resolvePiPackage()), "pi-ai", "dist", "api", "transform-messages.js");
+	assert.ok(existsSync(api), `pi-ai transformMessages not found at ${api}: set PI_PKG`);
+	const { transformMessages } = await import(pathToFileURL(api).href);
+	const command = commands.get("leviathan");
+	const live = { provider: "B", api: "openai-completions", id: "b", input: ["text"], baseUrl: "https://example.invalid" };
+	const foreign = { provider: "A", api: "openai-completions", id: "a" };
+	const ctxLive = { model: live, ui: ui() };
+	const think = (text, stopReason, stamp) => ({
+		role: "assistant",
+		provider: stamp.provider,
+		api: stamp.api,
+		model: stamp.id,
+		timestamp: 2,
+		usage: {},
+		stopReason,
+		content: [{ type: "thinking", thinking: text, thinkingSignature: "reasoning_content" }, { type: "text", text: "reply" }],
+	});
+	// A pair the guard will consider merging into: one stamp field empty matches any model.
+	const pairAhead = (text, stamp, stopReason) => {
+		const pair = cotPair(text, "think", `cot_${text}`, { provider: stamp.provider, api: stamp.api, model: "" });
+		return [{ ...pair[0], stopReason }, pair[1]];
+	};
+	const thoughts = (messages) =>
+		messages
+			.flatMap((message) => message.content ?? [])
+			.filter((block) => block.type === "toolCall")
+			.map((block) => String(block.arguments?.thought ?? ""));
+	const wire = (messages) => JSON.stringify(transformMessages(messages, live));
+	const user = (text, timestamp) => ({ role: "user", content: [{ type: "text", text }], timestamp });
+	for (const writer of ["forge", "transcribe"]) {
+		// `forge` reads a foreign turn and `transcribe` reads its own; either way the writer has to be live
+		// for this model, which the completed-turn control below proves before anything else is measured.
+		const stamp = writer === "forge" ? foreign : live;
+		const slots = writer === "forge" ? { forge: true } : { transcribe: true, forge: false };
+		writeConfig([{ provider: live.provider, model: live.id, persona: false, gate: false, ...slots, cot: "toolcall:think" }]);
+		await command.handler("reset", ctxLive);
+		await before({ systemPromptOptions: { sections: {} } }, ctxLive);
+		const runGuard = (messages) => guard({ type: "context_with_system", messages }, ctxLive)?.messages ?? messages;
+		const control = runGuard([head(""), turn, think("DONE_COT", "stop", stamp), user("next", 3)]);
+		assert.ok(thoughts(control).some((text) => text.includes("DONE_COT")), `${writer}: the writer is live for this model`);
+		for (const stopReason of ["aborted", "error"]) {
+			const messages = [head(""), turn, think("CANCELLED_PART", stopReason, stamp), user("continue", 3)];
+			const guarded = runGuard(messages);
+			assert.deepEqual(guarded.map((message) => message.role), messages.map((message) => message.role), `${writer}/${stopReason}: the failed turn reaches the host as it arrived`);
+			assert.equal(wire(guarded).includes("CANCELLED_PART"), false, `${writer}/${stopReason}: and its reasoning never reaches the wire`);
+			// A pair already ahead of that turn keeps exactly the reasoning it had.
+			const withPair = runGuard([head(""), turn, ...pairAhead("PAIR_COT", stamp, "toolUse"), think("CANCELLED_PART", stopReason, stamp), user("go", 4)]);
+			assert.equal(thoughts(withPair).some((text) => text.includes("CANCELLED_PART")), false, `${writer}/${stopReason}: the failed turn never merges into the pair`);
+			assert.ok(thoughts(withPair).some((text) => text.includes("PAIR_COT")), `${writer}/${stopReason}: and the pair keeps its own reasoning`);
+		}
+		// A pair that is itself failed is no carrier either, so the completed turn after it still arrives.
+		const after = runGuard([head(""), turn, ...pairAhead("DEAD_PAIR", stamp, "error"), think("SUCCESS_COT", "stop", stamp), user("go", 5)]);
+		assert.ok(wire(after).includes("SUCCESS_COT"), `${writer}: a completed turn after a failed pair is still delivered`);
+		assert.equal(thoughts(after).some((text) => text.includes("DEAD_PAIR\n\nSUCCESS_COT")), false, `${writer}: and it does not fold into the failed pair`);
+	}
+	writeConfig([{ provider: "CLIProxy-Chat", model: "deepseek-*", persona: true, gate: true, forge: true }]);
+	await command.handler("reset", { model: LEVIATHAN, ui: ui() });
+	await run(LEVIATHAN);
+}
+console.log("ok a failed turn is not promoted or merged");
 
 
 // ---------------------------------------------------------------------------
@@ -6712,6 +7247,82 @@ delete process.env[ENV_NAME];
 	assert.equal(personaAligned(framedPersona, scrubText(`${framedPersona}\n\nbar${BJOIN}${ZW}tail`, framed), framed), true, "a frame straddling the join is recognised");
 }
 console.log("ok the persona witness");
+
+// Run long false and fallback-true witnesses within a 128 MiB heap.
+{
+	const script = join(tempDir, "witness-heap.mjs");
+	const module = new URL("./scrub.js", import.meta.url).href;
+	writeFileSync(
+		script,
+		[
+			`import { BJOIN, CGJ, FRAME_CLOSE, parseScrub, personaAligned, scrubText } from ${JSON.stringify(module)};`,
+			`const specOf = (rules) => {`,
+			`  const parsed = parseScrub(JSON.stringify({ rules }));`,
+			`  if (!parsed.spec) throw new Error(parsed.error);`,
+			`  return parsed.spec;`,
+			`};`,
+			`const out = {};`,
+			// The reported wrong head: a persona the request never wrote, with a long tail.
+			`{`,
+			`  const spec = specOf([{ match: "other", action: "first" }]);`,
+			`  const wrong = "You are other\\n" + "data\\n".repeat(12000);`,
+			`  out.originalWrong = {`,
+			`    rewrites: scrubText("other", spec) !== "other",`,
+			`    answer: personaAligned("You are custom", wrong, spec),`,
+			`  };`,
+			`}`,
+			// A replace rule whose match spans the persona's own join: the head opens with its frame.
+			`{`,
+			`  const spec = specOf([{ match: "ALPHA\\n\\nTAIL", action: "replace", text: "bridge" }]);`,
+			`  const persona = "ALPHA";`,
+			`  const raw = persona + "\\n\\n" + "TAIL\\n" + "x\\n".repeat(12000);`,
+			`  const head = scrubText(raw, spec);`,
+			`  out.hiddenJoin = {`,
+			`    changed: head !== raw,`,
+			`    frame: head.startsWith(BJOIN + "bridge" + FRAME_CLOSE),`,
+			`    offRaw: !head.startsWith(persona),`,
+			`    offProjection: !head.startsWith(scrubText(persona, spec)),`,
+			`    answer: personaAligned(persona, head, spec),`,
+			`  };`,
+			`}`,
+			// The partial-marker / cross-join witness: the tail rule only fires on `base`.
+			`{`,
+			`  const spec = specOf([`,
+			`    { match: "alpha beta tail\\n\\nbase", action: "cgj" },`,
+			`    { match: "alpha", action: "cgj" },`,
+			`    { match: "tail\\n\\nbase", action: "cgj" },`,
+			`  ]);`,
+			`  const persona = "alpha b" + CGJ + "eta tail";`,
+			`  const encodedJoin = scrubText("tail\\n\\nbase", spec);`,
+			`  const head = scrubText(persona + "\\n\\n" + "base\\n" + "x\\n".repeat(12000), spec);`,
+			`  out.partialJoin = {`,
+			`    joinChanged: encodedJoin !== "tail\\n\\nbase",`,
+			`    holdsEncoded: head.includes(encodedJoin),`,
+			`    offRaw: !head.startsWith(persona),`,
+			`    offProjection: !head.startsWith(scrubText(persona, spec)),`,
+			`    answer: personaAligned(persona, head, spec),`,
+			`  };`,
+			`}`,
+			// The loose product: one rule whose match holds thousands of LFs, against a wrong head.
+			`{`,
+			`  const spec = specOf([{ match: "u" + "\\n".repeat(5000) + "v", action: "first" }]);`,
+			`  out.product = {`,
+			`    rewrites: scrubText("u" + "\\n".repeat(5000) + "v", spec) !== "u" + "\\n".repeat(5000) + "v",`,
+			`    answer: personaAligned("You are custom", "You are other\\n" + "data\\n".repeat(4000), spec),`,
+			`  };`,
+			`}`,
+			`console.log(JSON.stringify(out));`,
+		].join("\n"),
+	);
+	const child = spawnSync(process.execPath, ["--max-old-space-size=128", script], { encoding: "utf8", timeout: 120000 });
+	assert.equal(child.status, 0, `the witness fits a small heap: ${child.stderr.slice(-400)}`);
+	const heard = JSON.parse(child.stdout);
+	assert.deepEqual(heard.originalWrong, { rewrites: true, answer: false }, "the reported wrong head is refused");
+	assert.deepEqual(heard.hiddenJoin, { changed: true, frame: true, offRaw: true, offProjection: true, answer: true }, "a frame straddling the join is the persona under a long head");
+	assert.deepEqual(heard.partialJoin, { joinChanged: true, holdsEncoded: true, offRaw: true, offProjection: true, answer: true }, "an encoded join and its tail are the persona under a long head");
+	assert.deepEqual(heard.product, { rewrites: true, answer: false }, "a long wrong head is refused without a product-sized array");
+}
+console.log("ok the witness fits a small heap");
 
 // The steady state, on the real handler and the shipped persona: the head is the persona's own
 // projection followed by the writer's two LFs and the text after it. That head is recognised through

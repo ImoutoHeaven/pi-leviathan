@@ -28,7 +28,7 @@ import { homedir } from "node:os";
 const PACKAGE_DIR = dirname(fileURLToPath(import.meta.url));
 
 export const CONFIG_NAME = "leviathan.json";
-/** The two files that ship with the extension. A slot set to `true` names one of them. */
+/** The files that ship with the extension. A slot set to `true` names one of them. */
 export const DEFAULT_PROMPT = "prompt.md";
 export const DEFAULT_TURNS = "turn0.yml";
 export const DEFAULT_SCRUB = "scrub.yml";
@@ -246,11 +246,12 @@ export function parseConfig(text, dir) {
 			return { error: `${key} is not a config key (${CONFIG_KEYS.join(", ")})${hint}` };
 		}
 	}
-	const inherit = data.inherit ?? "keyed";
+	// Only missing keys take defaults; explicit null must fail validation.
+	const inherit = data.inherit === undefined ? "keyed" : data.inherit;
 	if (!INHERITS.includes(inherit)) return { error: `inherit must be ${INHERITS.join(", ")}` };
-	const fallback = readRecord(data.default ?? {}, [...SLOTS], "default");
+	const fallback = readRecord(data.default === undefined ? {} : data.default, [...SLOTS], "default");
 	if (fallback.error) return { error: fallback.error };
-	const rules = data.rules ?? [];
+	const rules = data.rules === undefined ? [] : data.rules;
 	if (!Array.isArray(rules)) return { error: "rules must be an array" };
 	const out = [];
 	for (const [index, rule] of rules.entries()) {
@@ -357,9 +358,9 @@ function absolutePath(value) {
  * decides again. A path slot accepts a path, and a path that is not absolute is taken from the
  * session's cwd, because a command line names what the user can see.
  *
- * The two shipped names are the exception: `prompt.md` and `turn0.yml` mean the package copy on
- * every layer, so they are kept bare. Turning one into a path would name a different file: the one
- * in whatever directory the recovering process happens to sit in.
+ * The shipped file names are the exception: `prompt.md`, `turn0.yml` and `scrub.yml` mean the package
+ * copy on every layer, so they are kept bare. Turning one into a path would name a different file:
+ * the one in whatever directory the recovering process happens to sit in.
  */
 function settingValue(key, value) {
 	if (value === undefined) return { value: undefined };
@@ -373,9 +374,9 @@ function settingValue(key, value) {
 		const shipped = key === "persona" ? DEFAULT_PROMPT : key === "turns" ? DEFAULT_TURNS : DEFAULT_SCRUB;
 		if (value === true) return { value: shipped };
 		if (typeof value !== "string" || !value.trim()) return { error: `a ${key} path must be non-empty` };
-		const text = value.trim();
-		if (text === shipped) return { value: shipped };
-		return { value: absolutePath(text) };
+		// Match shipped names exactly to preserve whitespace in custom paths.
+		if (value === shipped) return { value: shipped };
+		return { value: absolutePath(value) };
 	}
 	if (key === "transcribe" && typeof value === "string" && value.trim().toLowerCase() === "strict") {
 		return { value: "strict" };
@@ -400,6 +401,17 @@ export function sessionSettings(value) {
 		if (read.value !== undefined) out[key] = read.value;
 	}
 	return { settings: out };
+}
+
+/** Remove only the outer command quotes so Windows path separators survive. */
+function commandPath(text) {
+	const quote = text[0];
+	if (quote !== '"' && quote !== "'") return { value: text };
+	const close = text.indexOf(quote, 1);
+	if (close < 0) return { error: `a ${quote} quote does not close` };
+	if (close !== text.length - 1) return { error: `a value cannot follow the closing ${quote} quote` };
+	const inner = text.slice(1, close);
+	return inner.trim() ? { value: inner } : { error: "the quoted path is empty" };
 }
 
 /** The words a command may use for a slot's off and on state. */
@@ -435,6 +447,12 @@ export function settingFromCommand(name, value) {
 		return { key, value: true };
 	}
 	if (key === "transcribe" && keyword === "strict") return { key, value: "strict" };
+	if (key === "persona" || key === "turns" || key === "scrub") {
+		const unquoted = commandPath(text);
+		if (unquoted.error) return { error: `${key}: ${unquoted.error}` };
+		const read = settingValue(key, unquoted.value);
+		return read.error ? { error: read.error } : { key, value: read.value };
+	}
 	const read = settingValue(key, text);
 	return read.error ? { error: read.error } : { key, value: read.value };
 }

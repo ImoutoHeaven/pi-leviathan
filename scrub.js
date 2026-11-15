@@ -372,37 +372,37 @@ export function personaAligned(persona, existing, spec) {
 		if (/^\s*\n/.test(suffix) && scrubText(said + suffix, spec) === head) return true;
 	}
 	// The join may be rewritten as one match with what follows it, so the suffix comes from the head.
-	const tried = new Set();
-	const verify = (source) => {
-		if (tried.has(source)) return false;
-		tried.add(source);
-		return scrubText(source, spec) === head;
-	};
+	// Stream candidates to avoid retaining every persona-plus-suffix string.
+	const verify = (source) => scrubText(source, spec) === head;
 	const starts = separatorStarts(head);
 	for (const at of starts) if (verify(said + head.slice(at))) return true;
 	// One current canonical atom that consumed the join: undo that atom alone and keep the tail encoded,
 	// then read the separator runs out of that view.
 	const view = (text, at, length, decoded) => text.slice(0, at) + decoded + text.slice(at + length);
+	const viewHoldsHead = (decoded) => {
+		for (const position of separatorStarts(decoded)) if (verify(said + decoded.slice(position))) return true;
+		return false;
+	};
 	for (const atom of spec.atoms) {
 		const source = atom.loose ? stripWritten(atom.atom) : spec.atomSourceWord.get(atom.atom);
 		if (typeof source !== "string" || !source.includes("\n")) continue;
-		const hits = [];
 		if (atom.loose) {
 			// An obfuscating atom keeps the letters it read, so every newline inside it is a place the same
-			// atom could have started.
+			// atom could have started. Stream these pairs to avoid a product-sized array.
 			for (let offset = 0; offset < atom.atom.length; offset++) {
 				if (atom.atom[offset] !== "\n") continue;
-				for (const at of starts) hits.push(at - offset);
+				for (const at of starts) {
+					const start = at - offset;
+					if (start < 0 || start + atom.atom.length > head.length) continue;
+					const hit = head.slice(start, start + atom.atom.length);
+					if (!atom.test.test(hit)) continue;
+					if (viewHoldsHead(view(head, start, atom.atom.length, stripWritten(hit)))) return true;
+				}
 			}
-		} else {
-			for (let at = head.indexOf(atom.atom); at >= 0; at = head.indexOf(atom.atom, at + 1)) hits.push(at);
+			continue;
 		}
-		for (const at of hits) {
-			if (at < 0 || at + atom.atom.length > head.length) continue;
-			const hit = head.slice(at, at + atom.atom.length);
-			if (atom.loose ? !atom.test.test(hit) : hit !== atom.atom) continue;
-			const decoded = view(head, at, atom.atom.length, atom.loose ? stripWritten(hit) : source);
-			for (const position of separatorStarts(decoded)) if (verify(said + decoded.slice(position))) return true;
+		for (let start = head.indexOf(atom.atom); start >= 0; start = head.indexOf(atom.atom, start + 1)) {
+			if (viewHoldsHead(view(head, start, atom.atom.length, source))) return true;
 		}
 	}
 	return false;
@@ -514,7 +514,8 @@ function readDocument(data) {
 	for (const key of Object.keys(data)) {
 		if (!["scope", "rules"].includes(key)) return { error: `${key} is not a scrub key (scope, rules)` };
 	}
-	const scope = data.scope ?? "system";
+	// Only an absent key takes the default; a written `null` is rejected by the closed set below.
+	const scope = data.scope === undefined ? "system" : data.scope;
 	if (!SCRUB_SCOPES.includes(scope)) return { error: `scope must be ${SCRUB_SCOPES.join(", ")}` };
 	if (!Array.isArray(data.rules)) return { error: "rules must be an array" };
 	const rules = [];

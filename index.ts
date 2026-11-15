@@ -15,7 +15,7 @@
  * a built-in record with every switch off. Installing the extension with no config changes nothing.
  */
 
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -585,7 +585,6 @@ function injectTurns(
 	activeTools: string[] | undefined,
 	messages: any[],
 	next: any[] | undefined,
-	at: number,
 	forced: boolean,
 ) {
 	const specs = current.turns;
@@ -613,10 +612,6 @@ function injectTurns(
 		cot: effectiveCot,
 	});
 	const out = base === messages ? messages.slice() : base;
-	if (at > 0) {
-		const [moved] = out.splice(at, 1);
-		out.unshift(moved);
-	}
 	out.splice(out.findIndex((message) => message?.role !== "system"), 0, ...block);
 	return { messages: out, injected: true };
 }
@@ -698,7 +693,14 @@ function syncChannel(s: State, ctx: any, inherit: string) {
 		s.override = { ...s.override, key: modelKey(ctx.model) };
 		writeProcessAnswer(s.override);
 	}
-	publish(process.env, inherit === "none" || !s.override ? null : { ...s.override, key: publishKey(inherit, s.override.key) }, process.pid);
+	// Send file-derived scope without adding it to this process's explicit settings.
+	publish(
+		process.env,
+		inherit === "none" || !s.override
+			? null
+			: { ...s.override, key: publishKey(inherit, s.override.key), scope: inherit },
+		process.pid,
+	);
 }
 
 function turnsWriteCot(specs: TurnSpec[] | null) {
@@ -762,6 +764,21 @@ function configure(s: State, ctx: any, name: string, value: string): { ok: boole
 	return { ok: true, message: `${assignment.key} ${assignment.value}` };
 }
 
+/** Resolve existing targets natively; reject dangling links to preserve the link. */
+function configTarget(path: string): { target: string } | { error: string } {
+	try {
+		return { target: realpathSync(path) };
+	} catch (error: any) {
+		if (error?.code !== "ENOENT") return { error: error?.message ?? "unreadable" };
+	}
+	try {
+		if (lstatSync(path).isSymbolicLink()) return { error: "the file is a symlink whose target does not exist" };
+	} catch (error: any) {
+		if (error?.code !== "ENOENT") return { error: error?.message ?? "unreadable" };
+	}
+	return { target: path };
+}
+
 function remember(s: State, ctx: any): { ok: boolean; message: string } {
 	const provider = String(ctx?.model?.provider ?? "");
 	const id = String(ctx?.model?.id ?? "");
@@ -822,11 +839,25 @@ function remember(s: State, ctx: any): { ok: boolean; message: string } {
 	const before_ = `${JSON.stringify(out, null, "\t")}\n`;
 	const previous = at === 0 ? text.endsWith(before_) : false;
 	if (!previous) {
-		const tmp = `${path}.${process.pid}.tmp`;
+		// Keep relative resources based on the config alias when writing through a symlink.
+		const resolved = configTarget(path);
+		if ("error" in resolved) return { ok: false, message: `${path}: ${resolved.error}` };
+		const target = resolved.target;
+		let mode: number | null = null;
 		try {
-			mkdirSync(dirname(path), { recursive: true });
-			writeFileSync(tmp, before_);
-			renameSync(tmp, path);
+			mode = statSync(target).mode & 0o777;
+		} catch {
+			// New configs use the process umask.
+		}
+		const tmp = `${target}.${process.pid}.tmp`;
+		try {
+			mkdirSync(dirname(target), { recursive: true });
+			// Recreate staging files as 0600 because open mode does not tighten existing files. `wx` refuses a
+			// file that appeared in the meantime, so a planted symlink cannot redirect the write.
+			rmSync(tmp, { force: true });
+			writeFileSync(tmp, before_, { mode: 0o600, flag: "wx" });
+			chmodSync(tmp, mode === null ? 0o666 & ~process.umask() : mode);
+			renameSync(tmp, target);
 		} catch (error: any) {
 			try {
 				rmSync(tmp, { force: true });
@@ -864,9 +895,9 @@ function covers(earlier: any, later: any) {
 		const a = earlier[field];
 		if (a === undefined) continue;
 		const b = later[field] ?? "*";
-		let sentinel = "\uE000";
-		while (String(a).includes(sentinel)) sentinel += "\uE001";
-		if (!globMatch(a, String(b).replace(/\*/g, sentinel))) return false;
+		// `later`'s own `*` is the witness: `earlier` treats stars as wildcards, never as literals to match,
+		// so it cannot collide with what `earlier` spells.
+		if (!globMatch(a, String(b))) return false;
 	}
 	return true;
 }
@@ -1011,17 +1042,21 @@ export default function leviathan(pi: ExtensionAPI) {
 		forgetDelivery(s);
 		const { config } = loadConfig(configPath(), PACKAGE_DIR);
 		const inherited = decode(process.env[ENV_NAME], { ppid: process.ppid, pid: process.pid });
-		// The scope the parent chose is the parent's own answer, so it decides acceptance ahead of this
-		// file: a parent that set `tree` or `keyed` hands its answer down even when this config says
-		// `none`, and a parent that chose `none` hands nothing down.
-		const scope = inherited?.settings.inherit ?? config.inherit;
+		// Inherit the parent's resolved scope; self mirrors must leave file defaults reloadable.
+		const parentScope = inherited && !inherited.self ? inherited.scope : undefined;
+		const chosen = inherited?.settings.inherit ?? parentScope;
+		const scope = chosen ?? config.inherit;
 		if (inherited && (scope !== "none" || inherited.self)) {
-			s.override = { key: inherited.key, settings: inherited.settings };
+			s.override = {
+				key: inherited.key,
+				settings: parentScope === undefined ? inherited.settings : { ...inherited.settings, inherit: parentScope },
+			};
 		} else if (scope === "none" && inherited && !inherited.self) {
 			s.override = null;
 		} else {
 			s.override = readProcessAnswer();
 		}
+		writeProcessAnswer(s.override);
 		reapply(s, ctx);
 	});
 
@@ -1176,12 +1211,29 @@ export default function leviathan(pi: ExtensionAPI) {
 			: current.forge && liveModel
 				? forgeHistory(spoken, liveModel, effectiveCot, current.cotNames)
 				: spoken;
-		const marked = current.beat ? beatHistory(rewritten) : rewritten;
+		// A request that delivers a persona or a fabricated block needs the leading system message at index 0
+		// before `beat` numbers the history, or the markers count turns the later move shifts.
+		const personaCanLead = !forced && Boolean(current.text);
+		const turnsCanLead = !forced && Boolean(current.turns) && missingTurnTool(s, current, activeTools) === null;
+		let laid = rewritten;
+		if (personaCanLead || turnsCanLead) {
+			const head = leadingSystem(laid);
+			const usable = (personaCanLead && head >= 0 && headText(laid[head].content) !== undefined) || turnsCanLead;
+			// A held block was cut out of `work`, so the copy keeps the layout this request decided on.
+			if (usable && (head > 0 || (heldBlock && leadingSystem(messages) > 0))) {
+				laid = laid.slice();
+				if (head > 0) {
+					const [moved] = laid.splice(head, 1);
+					laid.unshift(moved);
+				}
+			}
+		}
+		const marked = current.beat ? beatHistory(laid) : laid;
 		let next = project(marked, Boolean(current.text) && !forced);
 		if (next === undefined && (marked !== work || withheld)) next = marked;
 		let at = leadingSystem(marked);
 		let delivered = false;
-		if (current.text) {
+		if (current.text && !forced) {
 			const target = at < 0 ? undefined : next === undefined ? marked[at] : next[at];
 			const existing = target ? headText(target.content) : undefined;
 			if (existing === undefined) {
@@ -1200,14 +1252,9 @@ export default function leviathan(pi: ExtensionAPI) {
 				// head that is actually there.
 				const aligned = personaAligned(current.text, existing, current.scrub);
 				const content = aligned ? existing : existing ? `${current.text}\n\n${existing}` : current.text;
-				if (content !== existing || at !== 0) {
+				if (content !== existing) {
 					next ??= marked.slice();
 					next[at] = { ...target, content };
-					if (at !== 0) {
-						const [moved] = next.splice(at, 1);
-						next.unshift(moved);
-						at = 0;
-					}
 				}
 				delivered = true;
 			}
@@ -1218,36 +1265,32 @@ export default function leviathan(pi: ExtensionAPI) {
 			(candidate.length === messages.length && candidate.every((m, i) => m === messages[i] || sameMessage(m, messages[i])));
 
 		let injected = false;
-		if (withheld) {
-			// The owned block is already out of `work`, and `injected` stays false. The delivery record below
-			// is the one every request gets, so the loss is reported once and nowhere else.
-		} else if (heldBlock) {
-			if (next === undefined && heldShape) {
-				// The transcript already holds the block, so this request delivers it: the scrub finishing
-				// path is told what is there, not what had to be written.
-				if (current.scrub) return finishScrub(s, ctx, current, messages, messages, delivered, true);
-				if (current.persona !== false || current.turnsSpec !== false) {
-					noteDelivery(s, ctx, current, delivered && !forced, true, false);
-				} else {
-					forgetDelivery(s);
+		// A withheld block is already out of `work` and stays out.
+		if (!withheld) {
+			if (heldBlock) {
+				if (next === undefined && heldShape) {
+					// The transcript already holds the block, so this request delivers it: the scrub finishing
+					// path is told what is there, not what had to be written.
+					if (current.scrub) return finishScrub(s, ctx, current, messages, messages, delivered, true);
+					if (current.persona !== false || current.turnsSpec !== false) {
+						noteDelivery(s, ctx, current, delivered && !forced, true, false);
+					} else {
+						forgetDelivery(s);
+					}
+					return undefined;
 				}
-				return undefined;
+				// Another rendering is what this request sends, so the block is re-inserted even when nothing
+				// else changed: `marked` is the history without the rendering that was there.
+				const out = (next ?? marked).slice();
+				const reinsertAt = out.findIndex((m) => m?.role !== "system");
+				out.splice(reinsertAt < 0 ? out.length : reinsertAt, 0, ...heldBlock);
+				next = out;
+				injected = true;
+			} else {
+				const spliced = injectTurns(s, ctx, current, effectiveCot, activeTools, next ?? marked, next, forced);
+				if (spliced.messages) next = spliced.messages;
+				injected = spliced.injected;
 			}
-			// Another rendering is what this request sends, so the block is re-inserted even when nothing
-			// else changed: `marked` is the history without the rendering that was there.
-			const out = (next ?? marked).slice();
-			if (at > 0) {
-				const [moved] = out.splice(at, 1);
-				out.unshift(moved);
-			}
-			const reinsertAt = out.findIndex((m) => m?.role !== "system");
-			out.splice(reinsertAt < 0 ? out.length : reinsertAt, 0, ...heldBlock);
-			next = out;
-			injected = true;
-		} else {
-			const spliced = injectTurns(s, ctx, current, effectiveCot, activeTools, next ?? marked, next, at, forced);
-			if (spliced.messages) next = spliced.messages;
-			injected = spliced.injected;
 		}
 
 		// The rewrite is last, after every slot that writes text has written it: the persona text, the

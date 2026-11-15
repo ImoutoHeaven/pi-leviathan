@@ -386,6 +386,12 @@ model in the process tree.
 | `/leviathan remember` | Prepend this model's complete eight-slot record to `leviathan.json` and apply it |
 | `/leviathan reset` | Clear session overrides and resolve from `leviathan.json` again |
 
+A path typed here may be wrapped in one pair of quotes, so `/leviathan persona "a b.md"` and
+`/leviathan turns "C:\dir\t.yml"` name the path they quote. One layer comes off before the path is
+resolved: a relative one from the launch directory, an absolute one as written, with backslashes kept.
+A quote that does not close, or that closes before the value ends, is a refused command and the slot
+keeps what it had. A path written in `leviathan.json` is literal, so a quote there is part of the name.
+
 `remember` writes all eight slots, including `false` values, as one rule at the front of `rules`
 ahead of any wildcards that would shadow it. Session `on` values for `persona`, `turns` and `scrub`
 are written as `true`, and relative file paths stay relative so the rule remains portable across
@@ -405,16 +411,18 @@ that failed to parse.
 Parent Pi sessions pass overrides to child Pi processes through the `PI_LEVIATHAN` environment
 variable.
 
-The payload is JSON, such as `{"k":"[\"CLIProxy-Chat\",\"glm-5.3\"]","p":1234}`, plus `"s"` when session
-slot overrides exist (for example `"s":{"persona":"/abs/alt.md","turns":false,"forge":true,"transcribe":"strict"}`).
-`k` is the model key or `*`, `p` is the publisher PID, and `s` holds validated slot settings. The key
-is the model's provider and id as a JSON array, because a joined spelling cannot say where one
-component ends: `["a/b","c"]` and `["a","b/c"]` are two models, and a key that is neither `*` nor
-such a pair is discarded. A malformed `s` rejects the entire payload so the child resolves cleanly
-from `leviathan.json`. A child
-accepts the variable only when `p` matches `process.ppid` or `process.pid`, re-publishes it under its
-own PID for grandchildren, and narrows `*` to its own model key when the effective scope is `keyed`.
-Values from unrelated processes or manual shell exports are discarded.
+The payload is JSON, such as `{"k":"[\"CLIProxy-Chat\",\"glm-5.3\"]","p":1234,"i":"keyed"}`, plus `"s"` when the
+session set slot values (for example `"s":{"persona":"/abs/alt.md","turns":false,"forge":true,"transcribe":"strict"}`).
+`k` is the model key or `*` and `p` is the publisher PID. `i` is the scope the session resolved
+(`keyed`, `tree` or `none`), which the child needs because its own file may say something else. `s`
+holds only the slots the session set, so every slot resolves on the child from its own layers; a scope
+the session typed itself is in `s.inherit` and agrees with `i`. `k` is a JSON array of provider and id,
+because a joined spelling cannot say where one component ends: `["a/b","c"]` and `["a","b/c"]` are two
+models. A payload with no `i`, an `s.inherit` that disagrees with it, or a malformed `s` is rejected
+whole, and the child resolves from `leviathan.json`. A child accepts the variable only when `p` matches
+`process.ppid` or `process.pid`, re-publishes it under its own PID for grandchildren, and narrows `*` to
+its own model key when the effective scope is `keyed`. Values from unrelated processes or manual shell
+exports are discarded.
 
 Spawners that construct a clean environment or insert an intermediate shell change the parent PID and
 cut the channel, so the child resolves from `leviathan.json`. In multi-session SDK hosts sharing one
@@ -429,9 +437,10 @@ first, followed by tools, rules, docs, project context, skills, working director
 
 The leading system message is the first `system` entry in the transcript. If an entry such as a
 `!command`'s `bashExecution` precedes Pi's run prompt patch, the guard moves that first system
-message to index `0`, where Pi reads the system prompt. If the transcript has no system message or
-its leading system message holds unsupported block types, the guard leaves the transcript unchanged
-and reports the loss.
+message to index `0`, where Pi reads the system prompt. A request that delivers `persona` or a
+fabricated block moves it before `beat` numbers the history, so the turn count is the same on the
+next pass. If the transcript has no system message or its leading system message holds unsupported
+block types, the guard leaves the transcript unchanged and reports the loss.
 
 While `persona` text is delivered, the guard strips Pi's stock identity sentence from the `preamble`
 section of every system message so it does not contradict the persona. Matching is exact string
@@ -445,10 +454,16 @@ extension sets `forceSystemPrompt` (checked at request build time because extens
 arbitrary order), Pi replaces all system messages with that string, and it does so after every
 transform has run. The rewritten spelling is therefore written onto that extension's own options
 object, and its own text is kept to be put back: `scrub off`, a later run, and a new session each
-restore it, while an edit the other extension made to the field in the meantime is left as it stands.
+restore it on the options object they reach, while an edit the other extension made to the field in
+the meantime is left as it stands.
 `persona` and `turns` are withheld in that state, the footer carries `!`, and `transcribe`, `forge`,
 `beat` and `scrub` still run. A block already in the transcript is withheld the same way: the request
 carries no owned block at all, so its call does not survive into it, whether or not that tool is active.
+
+That restore covers the run whose options object the extension was handed. Pi 1.5.2 clones run options
+for tool follow-up turns. After that clone, mid-run scrub changes may not reach a forced prompt until a
+new run. The public extension API exposes no live run-options object. This upstream limitation is
+wont-fix here.
 
 ## The fabricated conversation
 
@@ -476,7 +491,8 @@ assistant item, it is formatted ahead of `text` using the model's resolved `cot`
 or `toolcall:<name>`) and stamped with the live model so Pi treats the turn as native history. The
 sequence must start with `user`, every `call` must be followed immediately by one `result`, and any
 invalid item rejects the entire file, logs once, marks `!` in the footer, and leaves `persona`
-intact.
+intact. `call.arguments` must be a JSON object and defaults to `{}` when omitted. Acyclic shared
+aliases are accepted; cycles and non-JSON YAML values reject the file.
 
 The fabricated block is spliced immediately after leading `system` messages (ahead of any
 `compactionSummary` entry and the first user message) on each request without modifying the session

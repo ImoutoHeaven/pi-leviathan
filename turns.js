@@ -63,14 +63,37 @@ function fieldsOf(role, value, at) {
 	return { fields: value };
 }
 
+/** Track ancestors so shared aliases remain valid while cycles fail. */
+function jsonValue(value, ancestors) {
+	if (value === null || typeof value === "string" || typeof value === "boolean") return true;
+	if (typeof value === "number") return Number.isFinite(value);
+	if (typeof value !== "object") return false;
+	if (Array.isArray(value)) {
+		if (ancestors.includes(value)) return false;
+		ancestors.push(value);
+		const ok = value.every((item) => jsonValue(item, ancestors));
+		ancestors.pop();
+		return ok;
+	}
+	const proto = Object.getPrototypeOf(value);
+	if (proto !== Object.prototype && proto !== null) return false;
+	if (ancestors.includes(value)) return false;
+	ancestors.push(value);
+	const ok = Object.values(value).every((item) => jsonValue(item, ancestors));
+	ancestors.pop();
+	return ok;
+}
+
 function callOf(value, at) {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return { error: `${at}: call must be a mapping` };
 	for (const key of Object.keys(value)) {
 		if (!CALL_KEYS.includes(key)) return { error: `${at}: call carries ${key}, which it does not take` };
 	}
 	if (typeof value.name !== "string" || !value.name.trim()) return { error: `${at}: call needs a name` };
-	const args = value.arguments ?? {};
+	// A missing field takes an empty argument set; a written one, `null` included, must be a JSON mapping.
+	const args = value.arguments === undefined ? {} : value.arguments;
 	if (!args || typeof args !== "object" || Array.isArray(args)) return { error: `${at}: call arguments must be a mapping` };
+	if (!jsonValue(args, [])) return { error: `${at}: call arguments must hold JSON values` };
 	return { call: { name: value.name, arguments: { ...args } } };
 }
 
@@ -182,7 +205,8 @@ export function toMessages(specs, { provider, api, model, cot }) {
 		if (visible) content.push({ type: "text", text: visible });
 		if (spec.call) {
 			lastCall = `tc_${index}`;
-			content.push({ type: "toolCall", id: lastCall, name: spec.call.name, arguments: spec.call.arguments });
+			// Each render owns its arguments: a request hook may edit a call in place.
+			content.push({ type: "toolCall", id: lastCall, name: spec.call.name, arguments: structuredClone(spec.call.arguments) });
 		}
 		messages.push({
 			role: "assistant",

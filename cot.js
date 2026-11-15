@@ -146,6 +146,11 @@ export function isCotPairMessage(message, names) {
 	return getCotPairCall(message, names) !== null;
 }
 
+/** Prevent failed-turn reasoning from surviving Pi's later turn filtering. */
+export function failedStop(message) {
+	return message?.stopReason === "error" || message?.stopReason === "aborted";
+}
+
 /**
  * Whether the assistant message at `index` is preceded by a fabricated cot pair that belongs to it.
  * Standalone thought-only pairs (`cot_s_`), pairs from another model stamp, unreadable non-array
@@ -155,8 +160,10 @@ export function afterCotPair(messages, index, names) {
 	if (index < 2) return false;
 	const message = messages[index];
 	if (message?.role !== "assistant" || !Array.isArray(message.content) || isCotPairMessage(message, names)) return false;
+	if (failedStop(message)) return false;
 	const pairMsg = messages[index - 2];
 	const ackMsg = messages[index - 1];
+	if (failedStop(pairMsg)) return false;
 	const pairCall = getCotPairCall(pairMsg, names);
 	if (!pairCall || String(pairCall.id ?? "").startsWith(STANDALONE_PAIR_PREFIX)) return false;
 	if (ackMsg?.role !== "toolResult" || (ackMsg.toolCallId !== undefined && ackMsg.toolCallId !== pairCall.id)) return false;
@@ -691,6 +698,7 @@ function resolveOptions(options) {
  */
 export function transcribeOne(message, spec, names, index = 0, options = {}) {
 	if (message?.role !== "assistant" || !Array.isArray(message.content)) return message;
+	if (failedStop(message)) return message;
 	if (isCotPairMessage(message, names)) {
 		// A pair message carries a signed blank carrier beside its call; the special case exists to hand
 		// back a clean plaintext call, so every carrier signature goes, text carriers included.

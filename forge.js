@@ -20,6 +20,7 @@ import {
 	afterCotPair,
 	cotPair,
 	cotText,
+	failedStop,
 	findLiveCotCall,
 	isCotCall,
 	mergeCotPieces,
@@ -47,6 +48,7 @@ export function isSameModel(message, live) {
  */
 export function forgeOne(message, live, spec, index = 0, names = [spec?.name]) {
 	if (message?.role !== "assistant" || !Array.isArray(message.content)) return null;
+	if (failedStop(message)) return null;
 	if (isSameModel(message, live)) return null;
 	if (message.content.some((b) => isCotCall(b, names))) return null;
 
