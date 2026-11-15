@@ -263,89 +263,158 @@ model's own history on every later request.
 | `first` | Puts U+200B after the first rune of the match |
 | `soft` | Puts U+00AD inside each word long enough to hold one |
 | `cgj` | Puts U+034F after the first rune of each word |
-| `replace` | Swaps the match for the rule's `text`, inside a U+2060 frame |
+| `replace` | Writes the rule's `text` inside a canonical frame |
+| `delimiter` | Inserts members of `delimiters` between eligible graphemes, then frames the result |
+| `prandom` | Applies an ordered deterministic `steps` pipeline, then frames the result |
 
 Four actions insert an invisible marker and leave every other character of the match alone. A marker
 lands against a word: `zw` puts it after the gap it found, and `first`, `soft` and `cgj` put it inside
-a word. A marker with whitespace on both sides would be a token of its own, so a rule that could only
-produce one is refused, and so is one the action cannot mark at all, such as `first` on a one-rune
-match or `soft` on a word of four runes or fewer.
+a word. The parser requires an action to change its match and every marker to touch a word.
 
-`replace` is the action that changes the words, and it is the one that needs a frame. A replacement
-shares no character with the source, so nothing in the output says which word it came from, and a
-second pass would have no way to tell a replacement from text the prompt contained. The output
-therefore travels as `U+2060` + `text` + `U+2060 U+200B`:
+The three framed actions compile one payload per rule at load time. Every eligible occurrence of that
+literal match writes the same complete output: `U+2060` + `payload` + `U+2060 U+200B`. U+2060 is the word
+joiner; the tagged closer distinguishes a complete frame from an authored joiner. The frame wraps the
+whole match, including any source whitespace, and its reverse entry names that exact source.
 
+Complete current frames are atomic. The next pass preserves their entire bodies, including any raw
+matches a generated payload contains. A `jitter` step can therefore duplicate a source letter without
+letting another rule rewrite that source inside the frame. A complete current output is reserved syntax;
+unknown or incomplete frames retain their bytes and their bodies are scanned as ordinary text.
+
+Framed actions match the source's exact spelling. Marker actions retain case-insensitive Unicode
+matching and keep the letters they read. `delimiter` and `prandom` require both ends of a source hit
+to be native grapheme boundaries under every surface/source reading of current atoms. This includes
+the displayed bytes and all partial source expansions, so a legacy rewrite cannot activate a skipped
+hit on a later pass. Each owned marker inside a marker atom contributes an independent present/removed
+choice for this check. Atom bodies stay protected in the output.
+
+The boundary walk keeps deduplicated trailing graphemes, with limits of 64 contexts and 1,048,576
+retained UTF-16 code units. It checks context peaks before native grapheme resets, including those
+inside current atoms, so merging marker outputs preserves the budget verdict. The check completes
+before a generated rule writes anything. If either limit is exceeded, generated rules are skipped for
+that input string; marker and `replace` rules retain their behavior. This transient check uses the
+current atom tables and keeps no session provenance.
+
+Scanning selects the leftmost eligible match, longest at a tie; a partial-cluster or case-mismatched
+candidate leaves shorter eligible rules available. Complete marker outputs also remain atomic, so a
+shorter rule cannot rewrite part of a longer rule's current output.
+
+#### delimiter
+
+```yaml
+scope: system+user
+rules:
+  - match: "abcd"
+    action: delimiter
+    delimiters: ["|", "-", "_"]
+    select: cycle
 ```
-NSFW_CSAM  ->  U+2060 NSWF_CASM U+2060 U+200B
+
+`delimiters` is a nonempty array of nonempty literal strings. `select` defaults to `cycle`, which walks
+the array in gap order: the example's payload is `a|b-c_d`. `prng` chooses each gap's delimiter from a
+fixed per-rule stream. Both modes restart for every occurrence of the rule. A `"\r\n"` entry is one
+whole delimiter. Existing separators in the source retain their original bytes.
+
+Insertion happens between adjacent eligible graphemes of the same writing family. The families are
+Latin and CJK; CJK includes Han, Hiragana, Katakana, Hangul and Bopomofo, with shared letter marks such
+as the prolonged sound mark. Mixed Han/Kana text forms one CJK run. Latin-to-CJK boundaries,
+whitespace, punctuation, digits and emoji remain intact. Combining sequences, Han variation selectors,
+voiced kana and Hangul Jamo clusters travel as whole graphemes.
+
+#### prandom
+
+```yaml
+scope: system+user
+rules:
+  - match: "示例文本"
+    action: prandom
+    steps:
+      - op: swap
+        count: 1
+      - op: typo
+        count: 1
+        choices: ["示", "试", "例", "列"]
+      - op: jitter
+        count: 1
+      - op: lost
+        count: 1
+      - op: delimiter
+        delimiters: ["|", "-"]
+        select: prng
 ```
 
-U+2060 is the word joiner. It is default-ignorable, so it does not change how a tokenizer divides the
-text, and it has no glyph, so a reader sees the new word. The trailing U+200B is what makes the frame
-unambiguous: while an unknown joiner stays literal, an untagged pair cannot tell its own closer from a
-stray byte, and two sources around a replacement would encode to the same bytes. The frame goes around
-the whole match including its whitespace, which is what lets the reverse table in the file name the
-exact string to put back.
+`steps` is an ordered nonempty pipeline. Each stage reads the previous stage's text, segmented into
+its current graphemes. Edit operations use the same Latin/CJK family rules as `delimiter` and retain
+all other characters.
 
-A frame is the file's own work only in the exact shape and spelling its rule produces. One the current
-file does not name is not a frame at all: its delimiter bytes, joiners and closer included, stay where
-they sit, and its body is scanned as plain text — so a current rule that matches inside that body still
-rewrites it. Editing a replacement text therefore orphans what an earlier version wrote: the
-delimiters survive and the body is ordinary text from then on. The same is true of an unpaired joiner, a
-frame around a body holding another joiner, and any older pair shape.
-A rule file that fails to parse is reported once in the session and leaves every request unmodified,
-and the footer carries a trailing `!` while the slot is on without doing its work.
+| Operation | One operation |
+|---|---|
+| `swap` | Exchanges adjacent distinct graphemes within one family; selected pairs do not overlap |
+| `typo` | Replaces a grapheme with a different same-family member of `choices` |
+| `jitter` | Duplicates a selected grapheme directly after itself |
+| `lost` | Removes a selected grapheme |
 
-A swap fires only on the spelling its rule wrote. A case-insensitive hit would leave the reverse table
-holding a replacement whose source spelling it cannot name, so mapping the frame back would return a
-word the file never wrote. The four marker actions fire on any spelling, keep the letters they found,
-and their output is recognised as their own in every case they can produce: `ALPHA BETA` under a `zw`
-rule for `alpha beta` is one atomic span, so a rule matching `beta` never rewrites into it.
+Each edit step requires a positive integer `count`. It is the number of operations, rather than the
+final edit distance. Sites are selected without replacement within a stage; a later stage may edit
+text an earlier one inserted. `typo` requires explicit single-grapheme `choices`; a target need not
+already occur in that replacement pool. Counts must fit the available sites, and `swap` selects pairs
+with enough remaining capacity to complete the requested count.
 
-Identity is forward, never an inverse. Recognising what this file wrote compares the exact bytes of the
-raw rendering or of that rendering under the current rewrite; it never rebuilds a source through the
-reverse table, because with authored partial markers `S(R(x))` need not return `x`. The reverse
-table is used in two narrow places: the gate maps a complete current frame back to the code a model
-echoed, and a persona witness may decode one current atom that consumed the join while leaving the
-rest of the encoded tail in place. Fields the rewrite never touches are compared exactly, so a marker
-that landed on an assistant turn, a tool result, a call's arguments, an id, a tool name or a signature
-block is visible instead of being normalized away.
+An optional `delimiter` step takes `delimiters` and `select` and runs only at the pipeline's end. The
+whole pipeline produces one nonempty, changed payload and one frame. `lost` removes selected letters
+inside that payload; the reverse table still recovers the complete original match.
 
-#### What the rule file refuses
+Generation uses SHA-256 counter streams under `pi-leviathan/scrub/v1`. Seeds contain the literal match
+and normalized static parameters, with separate streams for pipeline steps. They contain no request,
+message position, occurrence counter, session, provider, model, other rule or history. Rule ordering
+and object-key ordering do not change a rule's output. Generation runs only while loading rules.
 
-A file that fails any of these is rejected whole, reported once, and leaves requests unchanged. The
-alternative is a table that silently drops what it cannot read and rewrites text nobody asked it to.
+Grapheme boundaries use native `Intl.Segmenter("en", { granularity: "grapheme" })` and the running
+Node/ICU Unicode data. Byte stability assumes the same segmentation behavior; a runtime upgrade that
+changes those boundaries can establish a new projection. Appending history under an unchanged rule
+specification and runtime preserves earlier projected message bytes.
 
-- An action outside the five above, or `drop`. Emptying a match lets the words on either side meet,
-  and nothing puts them back.
-- A `replace` rule with no `text`, or an empty one.
-- A `text` carrying one of the three markers U+200B, U+00AD or U+034F, or a U+2060. A replacement
-  frame's body holds neither, which is what keeps a complete current frame recognisable and reversible.
-- A `text` containing a match from the same file. The replacement would be rewritten again on the next
-  pass.
-- Two rules naming the same `text`. The reverse table holds one entry per replacement, and two sources
-  for one entry would make mapping a frame back a guess.
-- Two rules matching the same text in different case. Matching ignores case through Unicode folding,
-  so `Scope` and `\u017fCOPE` are one match and the later rule would quietly disappear.
-- A key outside the file's two, `scope` and `rules`, or a `scope` outside the two values above.
+#### Identity and validation
+
+Persona and fabricated-block identity compare the raw rendering or a forward projection byte for byte.
+The reverse table supplies a candidate only where a witness must recover a source across a consumed
+join; forward verification remains the deciding comparison. Fields outside scrub's scope, including
+assistant turns, tool results, call arguments, ids, names and signatures, retain their original bytes.
+
+A rule file is validated as a whole. A parse error is reported once and leaves requests unchanged; the
+footer carries a trailing `!` while the enabled slot has no usable specification. Validation covers:
+
+- The closed action, operation, scope and key sets, with parameters restricted to the action that owns them.
+- Nonempty, well-formed source strings, excluding the reserved U+200B/U+00AD/U+034F markers and U+2060 framing character. Authored ZWJ sequences remain valid source text.
+- Nonempty, changed framed payloads, excluding reserved frame/marker bytes and structural controls other than TAB, LF and CR.
+- Nonempty delimiter arrays and literal entries, supported selection modes, valid single-grapheme typo choices and feasible positive operation counts.
+- A terminal position for a pipeline's delimiter step and a nonempty final result after deletions.
+- Unique lowercase payload spellings across all framed actions, so the request inverse and the gate's case-normalized lookup each name one source.
+- Source patterns distinct under Unicode case folding, including `Scope` and `\u017fCOPE`.
+
+`replace` additionally retains its conservative check that `text` contains no raw match from the rule
+file. Generated `delimiter` and `prandom` payloads may contain such matches because their complete
+canonical frames protect the bodies. Removing an entire match remains outside the action set.
 
 #### The gate after a rewrite
 
-A code the model reads through a rewrite still reaches `ask_authorize_gate` as itself. `fields` is open
-at the tool schema, and normalization happens at the tool boundary and again inside the gate: markers a
-rule writes come off a code, so `N` + U+200B + `SFW` rules exactly as `NSFW` does, and a complete
-current replacement frame maps back through the reverse table to the field it replaced, in whatever
-case the model echoed it. A U+2060 outside a complete frame is reserved syntax, so it stays in the code
-and the call fails the closed set instead of being cleaned into a category nobody named. Without that,
-a gate would reject the enum it just showed the model.
+A complete current frame from `replace`, `delimiter` or `prandom` maps back to its source field before
+field separators are parsed. A delimiter containing TAB or LF therefore stays inside its field frame
+until decoding. The tool boundary uses the reverse table captured by the actual outbound request;
+file edits or model selection after sending do not reinterpret the request the model read. The next
+outbound request replaces that snapshot.
+
+`fields` remains open at the tool schema and is checked against the gate's closed set after decoding.
+Current frames support the gate's existing case-normalized lookup; ordinary obfuscation markers are
+removed from codes as before. Unknown frames retain their reserved joiners and fail field validation.
+Literal delimiters outside complete current frames keep their normal parsing behavior.
 
 #### The shipped file
 
-`scrub.yml` covers the stock identity sentence, the category names the gate offers, the Chinese words a
-risk filter reads as a category, and the English prose in the system prompt that names one. Every rule
-in it obfuscates, so a persona's own wording arrives intact. A `replace` rule is for a file that wants
-different words on the wire, and swapping an identity sentence changes how the persona reads at the
-gateway, which is why the shipped file keeps to markers.
+`scrub.yml` covers the stock identity sentence, documentation wording, category names and prose
+phrases. Ten rules use `replace`: the identity sentence, two documentation spans and seven prose
+phrases. The remaining rules insert markers. Custom rule files select `delimiter` and `prandom`
+with the same `scrub` path setting.
 
 ### inherit
 
@@ -541,7 +610,7 @@ with one `NEXT ACTION` line.
 - `cot.js`: `cot` formatting, `cotPair` construction, `transcribe` writer, and `beat` markers.
 - `forge.js`: cross-model chain-of-thought refilling and prefix-stability check.
 - `turns.js`: YAML turn-file parser, byte-keyed file cache, and message builder.
-- `scrub.js`: rule-file parser, the five actions, and the outbound rewrite with its inverse.
+- `scrub.js`: rule-file parser, the seven actions, and the outbound rewrite with its inverse.
 - `gate.js`: category table and `ask_authorize_gate` rulings.
 - `prompt.md`, `turn0.yml` and `scrub.yml`: default files used when `persona`, `turns` or `scrub` is `true`.
 
@@ -554,12 +623,12 @@ node check.mjs
 `node check.mjs` tests slot resolution, `PI_LEVIATHAN` inheritance, prompt head projection and stock
 preamble withholding, `remember` writes, gate rulings, YAML turn parsing and splicing, `forge` and
 `transcribe` (`true` and `"strict"`) purity, footer rendering, README examples, and `prompt.md`
-invariants. It runs 3456 slot combinations for prefix stability and fixed-point idempotence, with the
-`scrub` slot taking three values: off, the shipped file, and a file that swaps words. Two matrices
-cover every accepted rule shape: one for the obfuscating actions, one for `replace`, checking that a
-second pass of the file's own output does not drift, that undoing what the file wrote recovers its
-source, that every current replacement frame maps back through the reverse table, and that no marker
-is left with no word to sit against.
+invariants. It runs 5760 slot combinations for prefix stability and fixed-point idempotence, with the
+`scrub` slot taking five values: off, the shipped file, and custom `replace`, `delimiter` and `prandom`
+files. Marker and replacement matrices check canonical output, exact inversion and marker placement.
+Generated-action cases check Latin/CJK graphemes, operation counts and composition, deterministic
+reloads, frame atomicity and reverse entries. Guard cases exercise cloned history, appended-message
+prefixes, gate request snapshots and forced-prompt restoration.
 
 Identity is checked forward on the real handlers, not through an inverse. A persona head that carries
 a partial marker, or one a rule rewrote across the join with the text after it, is verified by putting

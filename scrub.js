@@ -16,14 +16,20 @@
  * other character, and a complete current rule output is atomic, so a second pass lands on the bytes
  * of the first. That holds on the file's own output, not on arbitrary text: an input that already
  * carries a marker of its own is the author's text, and stripping markers from it would not give it
- * back. The fifth action, `replace`, swaps the words, so it carries a frame of its own: the
- * replacement travels as `U+2060 text U+2060 U+200B`, and a load-time table maps that frame back to
- * the word it replaced. Nothing in the set deletes, because a delete lets its neighbours meet and no
- * marker can undo that.
+ * back.
  *
- * Content-deterministic: the same input always yields the same bytes, because every action is a
- * function of the matched text alone. No random marker position, no hash. This is what keeps a
- * prompt-cache prefix stable across turns while the slot is on.
+ * The three framed actions write their own words instead of marking the ones they found, so each one
+ * carries a frame: `replace`, `delimiter` and `prandom` all travel as `U+2060 payload U+2060 U+200B`,
+ * and one load-time table maps a frame back to the rule that wrote it. A payload is compiled once at
+ * load, so every occurrence of a rule writes the same bytes, and a complete frame is taken out whole
+ * before the plain text is scanned. That is what lets a `prandom` payload contain a raw match, or
+ * `jitter` duplicate a glyph, without a second pass finding anything inside it.
+ *
+ * Content-deterministic: the same input always yields the same bytes. A marker action is a function
+ * of the matched text alone; a framed payload is a function of the rule's own literal match and its
+ * static parameters, drawn from a fixed hash stream. No random marker position, no clock, no session,
+ * no message or occurrence index. This is what keeps a prompt-cache prefix stable across turns while
+ * the slot is on.
  *
  * Scope is a property of the file, not a second config slot: `scope: system` rewrites the whole
  * system prompt, `scope: system+user` adds user messages. Assistant and toolResult messages are
@@ -31,6 +37,7 @@
  * cross-model replay depends on.
  */
 
+import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { basename } from "node:path";
 import { cachedFile } from "./turns.js";
@@ -53,9 +60,6 @@ export const BJOIN = "\u2060";
 /** The closing half of a replacement frame. */
 export const FRAME_CLOSE = `${BJOIN}${ZW}`;
 
-/** Every invisible a text may carry for its own reasons, for matching a code a model typed through a rewrite. */
-const INVISIBLES = /[\u200b\u200c\u200d\u2060\ufeff\u00ad\u034f\u180e]/g;
-
 /**
  * The markers this file writes, and only those: U+200B from `zw` and `first`, U+00AD from `soft`,
  * U+034F from `cgj`.
@@ -75,20 +79,23 @@ export function stripWritten(value) {
 	return String(value ?? "").replace(WRITTEN_MARK_ALL, "");
 }
 
-/** The text with every invisible removed, so `N\u200bSFW` and `NSFW` compare equal. */
-export function stripInvisible(value) {
-	return String(value ?? "").replace(INVISIBLES, "");
-}
-
 /**
  * The actions, and what each does to the text it matched.
  *
- * Four of them insert a marker and change no other character. The fifth swaps the words and marks
- * the result with a frame, which is the only way a rewrite can stay reversible: without the frame, the
- * strip would have no way to tell a replacement from text the prompt itself contained.
+ * Four of them insert a marker and change no other character. The three framed actions swap the words
+ * for a payload compiled at load, which is the only way a rewrite can stay reversible: without the
+ * frame, the strip would have no way to tell a replacement from text the prompt itself contained.
  * `drop` is absent because emptying a match lets its neighbours meet, and no marker undoes a join.
  */
-export const SCRUB_ACTIONS = Object.freeze(["zw", "first", "soft", "cgj", "replace"]);
+export const SCRUB_ACTIONS = Object.freeze(["zw", "first", "soft", "cgj", "replace", "delimiter", "prandom"]);
+
+/** The keys a rule entry may carry: the shared head, then whatever the action needs beside it. */
+const RULE_KEYS = Object.freeze(["match", "action", "text", "delimiters", "select", "steps"]);
+
+/** One payload inside the one frame: `U+2060 payload U+2060 U+200B`. */
+function framed(payload) {
+	return BJOIN + payload + FRAME_CLOSE;
+}
 
 /** The scopes, in widening order. `system` is the default because it is the whole threat surface. */
 export const SCRUB_SCOPES = Object.freeze(["system", "system+user"]);
@@ -131,6 +138,10 @@ function marksTouchWords(marked) {
  *
  * `replace` is the exception that proves the rule: its frame may sit next to whitespace, because a
  * frame is read as a unit rather than removed character by character.
+ *
+ * This is the marker and `replace` table. `delimiter` and `prandom` are absent because their output is
+ * compiled once at load, from the rule's static parameters rather than from the bytes it matched; the
+ * rewrite reads the compiled output for every framed rule.
  */
 export function applyAction(action, text, replacement) {
 	switch (action) {
@@ -160,10 +171,572 @@ export function applyAction(action, text, replacement) {
 		case "replace":
 			// The frame wraps the whole match, whitespace included, and closes with `J + ZW`, so the reverse
 			// map is exact and no stray marker can imitate a closer.
-			return typeof replacement === "string" && replacement.length > 0 ? BJOIN + replacement + FRAME_CLOSE : text;
+			return typeof replacement === "string" && replacement.length > 0 ? framed(replacement) : text;
 		default:
 			return text;
 	}
+}
+
+/**
+ * Graphemes, one cluster at a time.
+ *
+ * Segmentation is part of what a payload is, so it may not depend on the host's default locale: the
+ * same rule file has to compile to the same bytes on every machine this package runs on. A fixed
+ * locale gives that; it does not freeze the table itself. `Intl.Segmenter` follows the ICU build
+ * bundled with the Node runtime, so a runtime or ICU upgrade may segment a newly assigned sequence
+ * differently, and a payload those clusters reach would then be different bytes. That is accepted and
+ * deliberate: the cluster table is the platform's, `RANDOM_NAMESPACE` names the algorithm that draws
+ * from it, and a change worth pinning is a namespace bump rather than a silent difference.
+ *
+ * Native, no dependency, and a cluster keeps a combining sequence, a Han variation selector, a Hangul
+ * Jamo cluster and an emoji sequence together, so no operation can split one.
+ */
+const SEGMENTER = new Intl.Segmenter("en", { granularity: "grapheme" });
+
+/** The clusters of one string, in order. */
+function graphemes(text) {
+	return [...SEGMENTER.segment(text)].map((part) => part.segment);
+}
+
+/**
+ * How many distinct trailing-cluster readings one string may keep before the generated actions give up.
+ *
+ * Each complete atom contributes up to two readings — the bytes this file wrote, and the text they were
+ * written from — and a pathological chain can keep them apart at every step. Two ceilings bound that
+ * work: a count of readings, and the total text all of them hold, so one very long multi-mark cluster
+ * cannot be copied into dozens of wide variants before the count trips. Past either ceiling the whole
+ * input refuses the generated actions, and the four marker actions plus `replace` run exactly as they
+ * always did. Both ceilings are internal constants, not configuration.
+ */
+const MAX_CONTEXTS = 64;
+/** How much text all trailing readings together may hold before the same answer applies. */
+const MAX_CONTEXT_UNITS = 1_048_576;
+
+/**
+ * The text one current atom was written from: a frame names its word, a marker atom keeps its letters.
+ *
+ * This is the one place a boundary question reads an atom, and it reads it as its source, never as its
+ * bytes alone: what decides whether a generated candidate owns a whole cluster is the text the author
+ * wrote as well as the text that travels.
+ */
+function atomSource(atom, spec) {
+	if (atom.loose) return stripWritten(atom.atom);
+	return spec.atomSourceWord.get(atom.atom) ?? atom.atom;
+}
+
+/** Both readings of one complete atom, deduplicated: the bytes that travel, and their source. */
+function atomBranches(atom, spec) {
+	const bytes = atom.atom;
+	const source = atomSource(atom, spec);
+	return source === bytes ? [bytes] : [bytes, source];
+}
+
+/** A marker this file writes, one at a time: the bytes a marker atom's surface carries. */
+const OWNED_MARK = /[\u200b\u00ad\u034f]/;
+
+/** Whether a text is one owned marker on its own. */
+function isOwnedMark(text) {
+	return text.length === 1 && OWNED_MARK.test(text);
+}
+
+/** Whether one retained-tail set is past what the walk will carry. */
+function overBudget(tails) {
+	if (tails.length > MAX_CONTEXTS) return true;
+	let held = 0;
+	for (const tail of tails) held += tail.length;
+	return held > MAX_CONTEXT_UNITS;
+}
+
+/**
+ * One literal chunk walked from every possible trailing cluster.
+ *
+ * Unicode breaking needs only the cluster before the position, so each reading is a row: the tail it
+ * started from, the last offset inside this chunk where it broke, and where its breaks fall. Two facts
+ * come out of one pass.
+ *
+ * The first is the boundary answer per offset of the chunk: an offset is a boundary only when every row
+ * breaks there, which is the intersection both guarantees need.
+ *
+ * The second is the peak the budget measures, and it is computed exactly rather than sampled. After
+ * consuming `i` code units of the chunk, a row that has not broken yet holds its own tail plus the first
+ * `i` units, and a row that broke at `r` holds only the units from `r` on — so rows sharing that `r` hold
+ * one and the same string and are counted once. That sum is taken before the break at `i` is recorded,
+ * because the break can only shrink what follows: the peak is the moment just before it.
+ */
+function walkChunk(chunk, tails, marks, base) {
+	const rows = tails.map((tail) => {
+		const starts = new Set();
+		for (const piece of SEGMENTER.segment(tail + chunk)) starts.add(piece.index - tail.length);
+		return { tail, broken: -1, starts };
+	});
+	// The chunk's own first offset is the join out of whatever came before it.
+	let joined = 0;
+	for (const row of rows) if (row.starts.has(0)) joined += 1;
+	const joins = joined === rows.length;
+	for (let at = 0; ; ) {
+		const seen = new Set();
+		let held = 0;
+		let all = true;
+		for (const row of rows) {
+			if (!row.starts.has(at)) all = false;
+			// A row that has not broken holds its tail plus everything read so far; one that broke at
+			// `broken` holds only what follows that offset, and rows sharing it hold the same string.
+			if (row.broken < 0) held += row.tail.length + at;
+			else if (!seen.has(row.broken)) {
+				seen.add(row.broken);
+				held += at - row.broken;
+			}
+		}
+		if (marks && at < chunk.length) marks[base + at] = all ? 1 : 0;
+		if (held > MAX_CONTEXT_UNITS) return null;
+		if (at >= chunk.length) break;
+		for (const row of rows) if (row.starts.has(at)) row.broken = at;
+		at += (chunk.codePointAt(at) ?? 0) > 0xffff ? 2 : 1;
+	}
+	const next = [];
+	const known = new Set();
+	for (const row of rows) {
+		const tail = row.broken < 0 ? row.tail + chunk : chunk.slice(row.broken);
+		if (known.has(tail)) continue;
+		known.add(tail);
+		next.push(tail);
+	}
+	if (overBudget(next)) return null;
+	return { tails: next, joins };
+}
+
+/**
+ * One complete atom walked from every possible trailing cluster, without reading inside it.
+ *
+ * A marker atom keeps its letters, so each marker it carries is optional on its own: a reading may hold
+ * the bytes this file wrote, or read that one marker away, and every combination of those choices is a
+ * reading some later pass can be holding. The literals between markers are walked like any other text, so
+ * a break inside the atom is still accounted for even though the atom's bytes travel whole.
+ *
+ * A framed atom has exactly two readings — the frame and the word it was written from — and both are
+ * walked, because a later pass judges the word and an earlier one judged the frame.
+ *
+ * The answer is the union of every reading's retained tails, plus whether every one of them breaks at the
+ * atom's own first offset: that is the join out of the piece before it.
+ */
+function atomWalk(part, tails, spec) {
+	const branches = part.loose ? null : atomBranches(part, spec);
+	const pieces = branches ?? part.atom.split(/([\u200b\u00ad\u034f])/u).filter((piece) => piece.length > 0);
+	const next = [];
+	const known = new Set();
+	let joins = true;
+	const take = (set) => {
+		for (const tail of set) {
+			if (known.has(tail)) continue;
+			known.add(tail);
+			next.push(tail);
+		}
+	};
+	for (const piece of branches ?? [pieces]) {
+		const steps = Array.isArray(piece) ? piece : [piece];
+		let states = tails;
+		let first = true;
+		for (const step of steps) {
+			if (Array.isArray(piece) && isOwnedMark(step)) {
+				const present = walkChunk(step, states, null, 0);
+				if (!present) return null;
+				const union = [];
+				const seen = new Set();
+				for (const tail of [...states, ...present.tails]) {
+					if (seen.has(tail)) continue;
+					seen.add(tail);
+					union.push(tail);
+				}
+				if (overBudget(union)) return null;
+				states = union;
+				continue;
+			}
+			const walked = walkChunk(step, states, null, 0);
+			if (!walked) return null;
+			if (first) {
+				joins = joins && walked.joins;
+				first = false;
+			}
+			states = walked.tails;
+		}
+		take(states);
+	}
+	if (overBudget(next)) return null;
+	return { tails: next, joins };
+}
+
+/**
+ * Which offsets of one string fall on a cluster boundary, over every native reading of that string.
+ *
+ * A generated payload is owned by whole clusters, and the same string changes shape as it is rewritten:
+ * this pass sees raw text where the next pass sees a complete atom. A decision therefore has to hold in
+ * every reading an atom can take — its own bytes, which break the text where the framing sits, and its
+ * source, which is the context the next pass will judge the same characters in again.
+ *
+ * The walk runs left to right over the actual bytes and carries only what Unicode breaking needs from
+ * the past: the set of possible trailing clusters, in the compact form `walkChunk` keeps. A raw piece is
+ * segmented once per reading and an offset survives only if every reading breaks there. An atom
+ * contributes its readings without any of its bytes being rewritten, and the join out of a piece is
+ * answered by the next piece's own first offset rather than assumed — a marker atom begins with a letter
+ * that can still belong to the cluster before it.
+ *
+ * Every partial interpretation the input can take is in that set, not just the two ends of it: a marker
+ * whose bytes a later pass no longer sees is one more reading, and those are the ones a mid-rewrite
+ * request actually holds. Requiring the intersection across all of them is what makes both guarantees
+ * hold at once. The readings that keep the framing bytes keep an accepted candidate from cutting a
+ * cluster the text really has, and the readings that read an atom as its source keep a candidate refused
+ * inside a source cluster refused on later projections, so the rewrite is a fixed point.
+ *
+ * `null` is the budget answer: the set grew past what this walk will carry, so no generated rule may fire
+ * anywhere in this string. The peak is measured at every offset of every piece and before every break, so
+ * the answer cannot depend on where this pass happened to cut its pieces — which is what the previous
+ * end-of-piece check got wrong, because the rewrite itself moves those cuts.
+ */
+function eligibility(parts, spec) {
+	const total = parts.reduce((sum, part) => sum + (part.text !== undefined ? part.text.length : part.atom.length), 0);
+	// One answer per actual offset, and every offset starts refused: an offset becomes a boundary only
+	// when every reading puts it there.
+	const marks = new Uint8Array(total + 1);
+	marks[0] = 1;
+	let tails = [""];
+	let base = 0;
+	for (const part of parts) {
+		if (part.text !== undefined) {
+			const walked = walkChunk(part.text, tails, marks, base);
+			if (!walked) return null;
+			// The offset after this piece is the next piece's first offset, whoever answers it.
+			tails = walked.tails;
+			base += part.text.length;
+			continue;
+		}
+		const walked = atomWalk(part, tails, spec);
+		if (!walked) return null;
+		if (base > 0) marks[base] = walked.joins ? 1 : 0;
+		tails = walked.tails;
+		base += part.atom.length;
+	}
+	marks[total] = 1;
+	return marks;
+}
+
+/**
+ * The writing families, as the scripts whose letters one run mixes freely.
+ *
+ * Script_Extensions is the relation, not Script: the prolonged sound mark, the kana repeat marks and
+ * the other shared CJK letters carry `Common` as their script and are still CJK text, and a cluster's
+ * base is what decides, so a mark with a combining suffix keeps the family of the glyph it sits on.
+ */
+const LATIN_LETTER = /^\p{Script=Latin}/u;
+const CJK_LETTER = /^[\p{Script_Extensions=Han}\p{Script_Extensions=Hiragana}\p{Script_Extensions=Katakana}\p{Script_Extensions=Hangul}\p{Script_Extensions=Bopomofo}]/u;
+/** A letter, by the Unicode general category, whatever script it belongs to. */
+const LETTER = /^\p{L}/u;
+/**
+ * Structural control bytes no payload may carry: C0 and C1 minus tab, LF and CR, because a delimiter
+ * entry that is "one string" may legitimately be a CRLF.
+ */
+const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
+
+/**
+ * The writing family of one cluster, or `undefined` when it is not a letter a rule may edit.
+ *
+ * Two families only: Latin, and the CJK scripts. Han beside Kana is one Japanese run, so a gap in it is
+ * a gap; a Latin letter beside a CJK one is a boundary and stays one.
+ *
+ * The base of the cluster has to be a letter before the script test runs, because Script_Extensions
+ * reaches the CJK scripts from shared punctuation: the ideographic comma and stop, the middle dots and
+ * fullwidth digits would otherwise be read as editable text. Whitespace, punctuation, digits and emoji
+ * belong to neither family, so no operation splits or edits them.
+ */
+function writingFamily(cluster) {
+	if (!cluster || !LETTER.test(cluster)) return undefined;
+	if (LATIN_LETTER.test(cluster)) return "latin";
+	if (CJK_LETTER.test(cluster)) return "cjk";
+	return undefined;
+}
+
+/**
+ * The PRNG: SHA-256 in counter mode, under a versioned namespace.
+ *
+ * The seed is the rule's own literal match plus the static parameters of the step, so a payload is a
+ * function of the rule file alone. No `Math.random`, no clock, no session, no provider or model, no
+ * message index, no occurrence index, no other rule and no history. The version in the namespace is
+ * what makes a later change of algorithm a deliberate bump rather than a silent difference.
+ */
+const RANDOM_NAMESPACE = "pi-leviathan/scrub/v1";
+
+/** The digest one seed is built from: the namespace, then the parts in a fixed order. */
+function seedOf(parts) {
+	return createHash("sha256").update(RANDOM_NAMESPACE).update("\u0000").update(JSON.stringify(parts)).digest();
+}
+
+/** One deterministic stream of 32-bit values, drawn from a seed. */
+function streamOf(seed) {
+	let block = Buffer.alloc(0);
+	let at = 0;
+	let counter = 0;
+	const next = () => {
+		if (at + 4 > block.length) {
+			const label = Buffer.alloc(4);
+			label.writeUInt32BE(counter++);
+			block = createHash("sha256").update(seed).update(label).digest();
+			at = 0;
+		}
+		const value = block.readUInt32BE(at);
+		at += 4;
+		return value;
+	};
+	return {
+		/** An unbiased integer in [0, bound). */
+		int(bound) {
+			if (!(bound > 1)) return 0;
+			const limit = Math.floor(0x100000000 / bound) * bound;
+			for (;;) {
+				const value = next();
+				if (value < limit) return value % bound;
+			}
+		},
+	};
+}
+
+/** The eligible gaps of one payload: a place a delimiter may sit, as an index into the clusters. */
+function eligibleGaps(clusters) {
+	const gaps = [];
+	for (let at = 0; at + 1 < clusters.length; at++) {
+		const left = writingFamily(clusters[at]);
+		if (left !== undefined && left === writingFamily(clusters[at + 1])) gaps.push(at);
+	}
+	return gaps;
+}
+
+/**
+ * The clusters with a delimiter between every eligible gap.
+ *
+ * `cycle` walks the delimiters in file order and starts again from zero for every occurrence of the
+ * rule, which the compiled payload gives for free: one match, one payload. `prng` draws each gap from
+ * the step's own stream. Either way the separators the text already had are left exactly where the
+ * author put them.
+ */
+function insertDelimiters(clusters, delimiters, select, stream) {
+	const gaps = new Map(eligibleGaps(clusters).map((at, ordinal) => [at, ordinal]));
+	if (gaps.size === 0) return clusters;
+	const out = [];
+	for (let at = 0; at < clusters.length; at++) {
+		out.push(clusters[at]);
+		if (!gaps.has(at)) continue;
+		out.push(delimiters[select === "prng" ? stream.int(delimiters.length) : gaps.get(at) % delimiters.length]);
+	}
+	return out;
+}
+
+/** Whether the two clusters at `at` can trade places: adjacent, same family, and not the same glyph. */
+function swappable(clusters, at) {
+	if (at + 1 >= clusters.length) return false;
+	const family_ = writingFamily(clusters[at]);
+	return family_ !== undefined && family_ === writingFamily(clusters[at + 1]) && clusters[at] !== clusters[at + 1];
+}
+
+/**
+ * The most pairs a payload can give up without overlap, as `best[at]` for every starting position.
+ *
+ * This plan is what makes `count` a promise: a pair is taken only where taking it still leaves enough
+ * pairs behind, so a choice can never block the rest of the count. On `abcd` with two swaps it finds
+ * both pairs instead of picking the middle and stopping.
+ */
+function pairPlan(clusters) {
+	const best = new Array(clusters.length + 2).fill(0);
+	for (let at = clusters.length - 1; at >= 0; at--) {
+		best[at] = best[at + 1];
+		if (swappable(clusters, at)) best[at] = Math.max(best[at], 1 + best[at + 2]);
+	}
+	return best;
+}
+
+/** `count` non-overlapping pairs, left to right, or `undefined` when the payload cannot hold them. */
+function selectPairs(clusters, count, stream) {
+	const best = pairPlan(clusters);
+	if (count > best[0]) return undefined;
+	const chosen = [];
+	let remaining = count;
+	let at = 0;
+	while (remaining > 0 && at + 1 < clusters.length) {
+		if (!swappable(clusters, at)) {
+			at += 1;
+			continue;
+		}
+		const canTake = 1 + best[at + 2] >= remaining;
+		const canSkip = best[at + 1] >= remaining;
+		if (canTake && (!canSkip || stream.int(2) === 0)) {
+			chosen.push(at);
+			remaining -= 1;
+			at += 2;
+			continue;
+		}
+		at += 1;
+	}
+	return remaining === 0 ? chosen : undefined;
+}
+
+/** `count` positions taken from `sites`, without replacement, in ascending order. */
+function selectSites(sites, count, stream) {
+	if (count > sites.length) return undefined;
+	const pool = sites.slice();
+	for (let at = 0; at < count; at++) {
+		const pick = at + stream.int(pool.length - at);
+		const held = pool[at];
+		pool[at] = pool[pick];
+		pool[pick] = held;
+	}
+	return pool.slice(0, count).sort((a, b) => a - b);
+}
+
+/** Whether `choices` holds a glyph this cluster could be mistyped as: another glyph of its family. */
+function sameFamilyChoice(cluster, choices) {
+	const family_ = writingFamily(cluster);
+	if (family_ === undefined) return false;
+	return choices.some((choice) => choice !== cluster && writingFamily(choice) === family_);
+}
+
+/** The glyph a typo writes over one cluster: a different glyph of the same family from `choices`. */
+function typoPick(cluster, choices, stream) {
+	const family_ = writingFamily(cluster);
+	const pool = choices.filter((choice) => choice !== cluster && writingFamily(choice) === family_);
+	return pool[stream.int(pool.length)];
+}
+
+/**
+ * One stage of a `prandom` pipeline, applied to the payload the previous stage produced.
+ *
+ * Sites are read from the payload the stage received, so a site this stage does not edit is the only
+ * thing it can still see: a glyph the same stage just inserted is never selected again. A glyph an
+ * earlier stage inserted is ordinary text by now, because the payload is re-segmented between stages
+ * (see `readRule`) — a deletion can leave two Jamo clusters that were separate marks joined into one
+ * cluster, and the next stage has to see that one cluster rather than the pieces it came from.
+ *
+ * Every operation touches only an eligible letter cluster. A count the payload cannot hold is refused
+ * at load rather than quietly shortened, because a rule that promised four edits and made two would
+ * leave the same text a second pass could find again.
+ */
+function runStep(clusters, step, stream) {
+	const eligible = [];
+	for (let at = 0; at < clusters.length; at++) if (writingFamily(clusters[at]) !== undefined) eligible.push(at);
+	switch (step.op) {
+		case "swap": {
+			const chosen = selectPairs(clusters, step.count, stream);
+			if (!chosen) return { error: `${step.count} swaps do not fit the payload` };
+			const out = clusters.slice();
+			for (const at of chosen) {
+				out[at] = clusters[at + 1];
+				out[at + 1] = clusters[at];
+			}
+			return { clusters: out };
+		}
+		case "typo": {
+			const sites = eligible.filter((at) => sameFamilyChoice(clusters[at], step.choices));
+			const chosen = selectSites(sites, step.count, stream);
+			if (!chosen) return { error: `${step.count} typos do not fit the payload` };
+			const out = clusters.slice();
+			for (const at of chosen) out[at] = typoPick(clusters[at], step.choices, stream);
+			return { clusters: out };
+		}
+		case "jitter": {
+			const chosen = selectSites(eligible, step.count, stream);
+			if (!chosen) return { error: `${step.count} duplications do not fit the payload` };
+			const marked = new Set(chosen);
+			const out = [];
+			for (let at = 0; at < clusters.length; at++) {
+				out.push(clusters[at]);
+				if (marked.has(at)) out.push(clusters[at]);
+			}
+			return { clusters: out };
+		}
+		case "lost": {
+			const chosen = selectSites(eligible, step.count, stream);
+			if (!chosen) return { error: `${step.count} deletions do not fit the payload` };
+			const marked = new Set(chosen);
+			return { clusters: clusters.filter((_, at) => !marked.has(at)) };
+		}
+		case "delimiter":
+			return { clusters: insertDelimiters(clusters, step.delimiters, step.select, stream) };
+		default:
+			return { error: `${step.op} is not a step this file runs` };
+	}
+}
+
+/**
+ * A framed rule, or the reason its payload cannot be one.
+ *
+ * Every framed payload has to say something: it is nonempty, it differs from the match, and it carries
+ * no byte of the framing itself. The frame is the only thing that marks the output as this file's own
+ * work, so a payload that closed it early would leave text no later pass could read back.
+ */
+function framedRule(match, action, payload, params, at) {
+	const label = action === "replace" ? "replace text" : `${action} payload`;
+	if (payload.length === 0) return { error: `${at}: ${label} is empty` };
+	if (payload === match) return { error: `${at}: ${label} leaves ${JSON.stringify(match)} unchanged, so the rule would never fire` };
+	// A payload that is not well-formed text could not be read back byte for byte, and a structural
+	// control byte inside one would be a second framing channel beside the frame itself.
+	if (!payload.isWellFormed()) return { error: `${at}: ${label} is not well-formed Unicode` };
+	if (CONTROL.test(payload)) return { error: `${at}: ${label} carries a structural control character` };
+	if (WRITTEN_MARK.test(payload)) return { error: `${at}: ${label} carries a marker this file writes` };
+	if (payload.includes(BJOIN)) return { error: `${at}: ${label} carries a joiner` };
+	return { rule: { match, action, ...params, framed: true, payload, output: framed(payload) } };
+}
+
+/** The delimiter set and mode one rule or step names, or the reason it names none. */
+function readDelimiters(value, at) {
+	const delimiters = value.delimiters;
+	if (!Array.isArray(delimiters) || delimiters.length === 0) return { error: `${at}: delimiters must be a nonempty array` };
+	for (const entry of delimiters) {
+		if (typeof entry !== "string" || entry.length === 0) return { error: `${at}: every delimiter must be a nonempty string` };
+		if (!entry.isWellFormed()) return { error: `${at}: delimiter ${JSON.stringify(entry)} is not well-formed Unicode` };
+		if (CONTROL.test(entry)) return { error: `${at}: delimiter ${JSON.stringify(entry)} carries a structural control character` };
+		// Only the framing syntax is reserved: an authored ZWJ or ZWNJ inside a separator is the author's
+		// own byte and travels as written.
+		if (WRITTEN_MARK.test(entry)) return { error: `${at}: delimiter ${JSON.stringify(entry)} carries a marker this file writes` };
+		if (entry.includes(BJOIN)) return { error: `${at}: delimiter ${JSON.stringify(entry)} carries a joiner` };
+	}
+	const select = value.select === undefined ? "cycle" : value.select;
+	if (select !== "cycle" && select !== "prng") return { error: `${at}: select must be cycle or prng` };
+	return { delimiters: [...delimiters], select };
+}
+
+/** The steps of a `prandom` pipeline, or the reason they are not a pipeline. */
+function readSteps(value, at) {
+	const steps = value.steps;
+	if (!Array.isArray(steps) || steps.length === 0) return { error: `${at}: steps must be a nonempty array` };
+	const out = [];
+	for (const [index, step] of steps.entries()) {
+		const where = `${at}.steps[${index + 1}]`;
+		if (!step || typeof step !== "object" || Array.isArray(step)) return { error: `${where} is not an object` };
+		const op = step.op;
+		if (op === "delimiter") {
+			for (const key of Object.keys(step)) if (!["op", "delimiters", "select"].includes(key)) return { error: `${where}: ${key} is not one of op, delimiters, select` };
+			if (index !== steps.length - 1) return { error: `${where}: delimiter is only allowed as the final step` };
+			const read = readDelimiters(step, where);
+			if (read.error) return { error: read.error };
+			out.push({ op, delimiters: read.delimiters, select: read.select });
+			continue;
+		}
+		if (!["swap", "typo", "jitter", "lost"].includes(op)) return { error: `${where}: op must be swap, typo, jitter, lost or delimiter` };
+		for (const key of Object.keys(step)) if (!["op", "count", "choices"].includes(key)) return { error: `${where}: ${key} is not one of op, count, choices` };
+		if (!Number.isInteger(step.count) || step.count <= 0) return { error: `${where}: count must be a positive integer` };
+		if (op !== "typo") {
+			if (step.choices !== undefined) return { error: `${where}: ${op} takes no choices` };
+			out.push({ op, count: step.count });
+			continue;
+		}
+		if (!Array.isArray(step.choices) || step.choices.length === 0) return { error: `${where}: typo needs a nonempty choices array` };
+		for (const choice of step.choices) {
+			if (typeof choice !== "string" || choice.length === 0) return { error: `${where}: every choice must be a nonempty string` };
+			if (!choice.isWellFormed()) return { error: `${where}: choice ${JSON.stringify(choice)} is not well-formed Unicode` };
+			if (CONTROL.test(choice)) return { error: `${where}: choice ${JSON.stringify(choice)} carries a structural control character` };
+			if (WRITTEN_MARK.test(choice)) return { error: `${where}: choice ${JSON.stringify(choice)} carries a marker this file writes` };
+			if (choice.includes(BJOIN)) return { error: `${where}: choice ${JSON.stringify(choice)} carries a joiner` };
+			if (graphemes(choice).length !== 1) return { error: `${where}: choice ${JSON.stringify(choice)} is not a single grapheme` };
+		}
+		out.push({ op, count: step.count, choices: [...step.choices] });
+	}
+	return { steps: out };
 }
 
 function escapeRegExp(value) {
@@ -171,8 +744,36 @@ function escapeRegExp(value) {
 }
 
 /**
- * One parsed file. `rules` keeps the compiled order for reporting; `regex`, `matchers` and the
- * atom table carry the actual work, so a request is one scan with no per-turn compilation.
+ * A regular expression the runtime has really compiled, or the failure it raised trying.
+ *
+ * Constructing a `RegExp` is lazy in V8: the source is checked at construction, and the compiled code
+ * is made on the first match attempt. So construction alone says nothing about whether a pattern will
+ * work, and a pattern large enough to exceed the native code budget throws at the first `test` — which
+ * is exactly when a request is already in flight. Both representations are forced here, one-byte and
+ * two-byte, because the two-byte form is compiled separately and has a budget of its own.
+ *
+ * Every pattern built from a rule's own text goes through this, so a file that cannot be compiled is
+ * refused at load rather than at the first outbound string.
+ */
+function nativeRegExp(pattern, flags) {
+	const regex = new RegExp(pattern, flags);
+	regex.lastIndex = 0;
+	regex.test("");
+	regex.lastIndex = 0;
+	regex.test("\u0100");
+	regex.lastIndex = 0;
+	return regex;
+}
+
+/**
+ * One parsed file. `rules` keeps the compiled order for reporting; the two scanners and the atom table
+ * carry the actual work, so a request is one pass with no per-turn compilation.
+ *
+ * Two scanners, because eligibility differs between the two kinds of rule. A marker rule fires on any
+ * case-folded spelling, so its scanner is `/iu`. A framed rule fires only on the spelling the file
+ * wrote, so its scanner is literal. Keeping them apart is not tidiness: one union regex lets a longer,
+ * ineligible framed candidate swallow the span a shorter eligible marker rule would have taken, and
+ * then the shorter rule never fires on that request.
  */
 function build(scope, rules) {
 	const sorted = [...rules].sort((a, b) => {
@@ -180,40 +781,63 @@ function build(scope, rules) {
 		if (length !== 0) return length;
 		return a.match < b.match ? -1 : a.match > b.match ? 1 : 0;
 	});
-	// `(?!)` never matches, so a file with no rules rewrites nothing instead of matching every gap.
-	const source = sorted.map((rule) => escapeRegExp(rule.match)).join("|") || "(?!)";
-	const regex = new RegExp(source, "giu");
-	const anyMatch = new RegExp(source, "iu");
-	// One anchored, case-insensitive test per rule, in the same order the scan uses. The lookup cannot be
-	// keyed by a lowered string: `/iu` folds a match to its rule through Unicode case folding, and
-	// lowercasing is not that relation — `\u017fCOPE` folds to `Scope` while lowering to `\u017fcope`.
-	// Asking each rule whether it is the spelling at hand keeps one definition of sameness.
-	const matchers = sorted.map((rule) => ({ rule, test: new RegExp(`^(?:${escapeRegExp(rule.match)})$`, "iu") }));
-	// Replacement text back to the word it replaced, keyed by the exact spelling the file wrote. The
+	// `(?!)` never matches, so a scanner with no rules rewrites nothing instead of matching every gap.
+	const alternation = (entries) => entries.map((rule) => escapeRegExp(rule.match)).join("|") || "(?!)";
+	const anyMatch = nativeRegExp(alternation(sorted), "iu");
+	const loose = sorted.filter((rule) => !rule.framed);
+	const exact = sorted.filter((rule) => rule.framed);
+	// The lookup cannot be keyed by a lowered string: `/iu` folds a match to its rule through Unicode case
+	// folding, and lowercasing is not that relation — `\u017fCOPE` folds to `Scope` while lowering to
+	// `\u017fcope`. Asking each rule whether it is the spelling at hand keeps one definition of sameness.
+	const matchers = loose.map((rule) => ({ rule, test: nativeRegExp(`^(?:${escapeRegExp(rule.match)})$`, "iu") }));
+	// A framed scan is literal, so the matched bytes name their own rule directly.
+	const exactRules = new Map(exact.map((rule) => [rule.match, rule]));
+	// The same rules, one anchored test each, for the case where a candidate's own span cuts a cluster:
+	// the longer candidate is refused and a shorter rule at the same start may still be whole.
+	const sticky = exact.map((rule) => ({ rule, test: nativeRegExp(escapeRegExp(rule.match), "yu") }));
+	const scans = [
+		{ regex: nativeRegExp(alternation(loose), "giu"), lookup: (hit) => matchers.find((entry) => entry.test.test(hit))?.rule },
+		{
+			regex: nativeRegExp(alternation(exact), "gu"),
+			lookup: (hit) => exactRules.get(hit),
+			// Longest first, so the answer stays the one this scan would have given at that position.
+			shorterAt(index, value, accept) {
+				for (const entry of sticky) {
+					entry.test.lastIndex = index;
+					const hit = entry.test.exec(value);
+					if (!hit) continue;
+					const candidate = { index, length: hit[0].length, rule: entry.rule };
+					if (accept(candidate)) return candidate;
+				}
+				return undefined;
+			},
+		},
+	];
+	// Framed payload back to the word the rule replaced, keyed by the exact spelling the file wrote. The
 	// request inverse reads it exactly, because a frame is only reversible at the spelling its own rule
 	// produced; the gate folds case on its side, where a code the model echoed back is expected to
-	// arrive in any case. One entry per `replace` rule; the parser refuses a file where two of them name
-	// the same text, because then the answer would not be a function.
+	// arrive in any case. One entry per framed rule — `replace`, `delimiter` and `prandom` — because the
+	// inverse names a source word for every frame this file can write, whatever action wrote it.
 	const reverse = new Map();
-	for (const rule of sorted) if (rule.action === "replace") reverse.set(rule.text, rule.match);
+	for (const rule of sorted) if (rule.framed) reverse.set(rule.payload, rule.match);
 	// The complete canonical output of every current rule, spelled once at load, as the shape the rule
 	// leaves behind. A span equal to one of these is the file's own work, so it is atomic: a raw match
 	// never crosses into it and nothing rewrites it again.
 	//
 	// The four obfuscating actions fire on any spelling (`/iu`) and keep the letters they found, so
-	// their output is recognised in every case the rule can produce. `replace` fires only on the exact
-	// spelling the file wrote, so its frame is atomically recognised only at that spelling.
+	// their output is recognised in every case the rule can produce. A framed action fires only on the
+	// exact spelling the file wrote, so its frame is atomically recognised only at that spelling.
 	const atomSourceWord = new Map();
 	const atoms = [];
 	for (const rule of sorted) {
-		const atom = applyAction(rule.action, rule.match, rule.text);
+		const atom = rule.framed ? rule.output : applyAction(rule.action, rule.match);
 		if (typeof atom !== "string" || atom === rule.match) continue;
-		const loose = rule.action !== "replace";
+		const loose = !rule.framed;
 		if (!loose && !atomSourceWord.has(atom)) atomSourceWord.set(atom, rule.match);
 		// Deduplicated by bytes only. `Scope` and `ſCOPE` are two exact replacement outputs of two rules,
 		// and `/iu` calls them one spelling; folding them here would leave the second frame with no inverse.
 		if (atoms.some((known) => known.atom === atom)) continue;
-		atoms.push({ atom, loose, test: new RegExp(`^(?:${escapeRegExp(atom)})$`, "iu") });
+		atoms.push({ atom, loose, test: nativeRegExp(`^(?:${escapeRegExp(atom)})$`, "iu") });
 	}
 	// Longest first, so a shorter rule can never claim the head of a longer rule's canonical output.
 	const atomPattern = atoms
@@ -224,37 +848,103 @@ function build(scope, rules) {
 	return {
 		scope,
 		rules: sorted,
-		regex,
 		anyMatch,
-		matchers,
+		scans,
+		// Whether any rule needs the cluster walk at all. A file of markers and replacements never pays for
+		// it, which is what keeps the old actions exactly as cheap as they were.
+		generated: sorted.some((rule) => rule.generated),
 		reverse,
 		atomSourceWord,
 		atoms,
-		atomRegex: new RegExp(atomPattern, "giu"),
+		atomRegex: nativeRegExp(atomPattern, "giu"),
 	};
 }
 
 /**
- * Every rule applied once, in one alternation scan.
+ * Every rule applied once, left to right.
  *
  * Longest match first, for correctness inside this pass: `NSFW_CSAM` and `CSAM` both match at one
  * position, and the longer spelling has to win there or the output reads as a half-rewritten code.
  * What makes a second pass a no-op is upstream: a complete output of a current rule is atomic, so the
- * scan never sees the bytes it wrote.
+ * pass never sees the bytes it wrote.
  *
- * The scan is case-insensitive. An obfuscating action survives that, because a marker is the same work
- * in any case and it keeps the letters it read. A swap loses the spelling it read, since the reverse
- * table holds a replacement and the one word the file named, and nothing about case. So a swap fires
- * only on the spelling the file wrote.
+ * Each scanner reports its own leftmost candidate and the pass keeps the earlier one, the longer one at
+ * a tie, and the earlier rule in the file's own longest-first order after that. Neither scanner can hide
+ * the other's rule, because each holds only rules that are eligible inside it: a framed rule at its
+ * literal spelling, a marker rule at any case-folded one.
+ *
+ * A generated payload is owned by whole clusters. A candidate from `delimiter` or `prandom` whose span
+ * cuts a cluster of the string being rewritten is not this file's work to do, so it is passed over — but
+ * passing over it is not enough, because it would swallow a whole candidate that starts where it does.
+ * The shorter rules are asked at that same position, and only then does the walk move on by one code point.
+ *
+ * Each scanner keeps its own next candidate and seeks again only once the cursor has passed it, so the
+ * whole pass is one walk over the text: a scanner that has run out is never rescanned, and a candidate
+ * already found is never looked for twice.
  */
-function rewriteIn(text, spec) {
-	return text.replace(spec.regex, (matched) => {
-		// A swap fires only on the spelling the file wrote; an obfuscating rule fires on any case-folded
-		// spelling, because the marker is the same work there and the letters it found are kept.
-		const found = spec.matchers.find((entry) => (entry.rule.action === "replace" ? matched === entry.rule.match : entry.test.test(matched)));
-		if (!found) return matched;
-		return applyAction(found.rule.action, matched, found.rule.text);
-	});
+function rewriteIn(text, spec, native, base) {
+	const state = spec.scans.map((scan) => ({ scan, at: 0, hit: null, done: false }));
+	// A generated candidate is owned by whole clusters of the whole string, in every reading it can take;
+	// the answer comes from the one walk done before any of them ran, at this span's own offset.
+	const whole_ = (candidate) => {
+		if (!candidate.rule.generated) return true;
+		const marks = native();
+		if (!marks) return false;
+		return marks[base + candidate.index] === 1 && marks[base + candidate.index + candidate.length] === 1;
+	};
+	const seek = (entry) => {
+		for (;;) {
+			entry.scan.regex.lastIndex = entry.at;
+			const found = entry.scan.regex.exec(text);
+			if (!found) {
+				entry.done = true;
+				entry.hit = null;
+				return;
+			}
+			const rule = entry.scan.lookup(found[0]);
+			// A candidate no rule in this scan owns is not a match here; step past it and keep looking.
+			if (!rule) {
+				entry.at = found.index + found[0].length;
+				continue;
+			}
+			const hit = { index: found.index, length: found[0].length, rule };
+			if (whole_(hit)) {
+				entry.hit = hit;
+				return;
+			}
+			const shorter = entry.scan.shorterAt?.(found.index, text, whole_);
+			if (shorter) {
+				entry.hit = shorter;
+				return;
+			}
+			// Nothing at this start is whole, so the next candidate can only begin after it. The walk moves on
+			// by exactly one code point, and never by one UTF-16 unit: a unit would land inside a surrogate
+			// pair, and a sticky regex backs such a position down to the start of the pair, which would find
+			// the same candidate forever. It does not jump to the next cluster boundary either, because the
+			// exact scan also holds `replace` rules, whose eligibility is not measured in clusters.
+			entry.at = found.index + ((text.codePointAt(found.index) ?? 0) > 0xffff ? 2 : 1);
+		}
+	};
+	let out = "";
+	let cursor = 0;
+	for (;;) {
+		let best;
+		for (const entry of state) {
+			if (!entry.done && (!entry.hit || entry.hit.index < cursor)) {
+				entry.at = cursor;
+				seek(entry);
+			}
+			const hit = entry.hit;
+			if (!hit) continue;
+			if (best && (hit.index > best.index || (hit.index === best.index && hit.length <= best.length))) continue;
+			best = hit;
+		}
+		if (!best) break;
+		out += text.slice(cursor, best.index);
+		out += best.rule.framed ? best.rule.output : applyAction(best.rule.action, text.slice(best.index, best.index + best.length));
+		cursor = best.index + best.length;
+	}
+	return cursor === 0 ? text : out + text.slice(cursor);
 }
 
 /**
@@ -273,7 +963,7 @@ function spans(text, spec) {
 		// The exact spelling wins; a case-folded variant is this file's own work only for an action that
 		// keeps the letters it read.
 		const entry = spec.atoms.find((known) => known.atom === hit[0]) ?? spec.atoms.find((known) => known.loose && known.test.test(hit[0]));
-		// A `replace` frame is this file's own only at the spelling its rule wrote; any other case is the
+		// A framed output is this file's own only at the spelling its rule wrote; any other case is the
 		// author's text and is scanned as plain bytes.
 		if (!entry || (!entry.loose && hit[0] !== entry.atom)) continue;
 		if (hit.index > at) out.push({ text: text.slice(at, hit.index) });
@@ -298,8 +988,34 @@ function spans(text, spec) {
 export function scrubText(text, spec) {
 	if (!spec || typeof text !== "string" || text.length === 0) return text;
 	const parts = spans(text, spec);
-	if (parts.length === 1 && parts[0].text !== undefined) return rewriteIn(parts[0].text, spec);
-	return parts.map((span) => (span.text !== undefined ? rewriteIn(span.text, spec) : span.atom)).join("");
+	// The eligibility map covers the whole string and is built once, before any generated rule runs: a
+	// budget that runs out anywhere disables every generated match in this string, including the ones
+	// earlier in it, or a later projection could disagree with this one. A resolved `null` is cached too,
+	// so a refused string never walks its parts again. A file with no generated rule never asks.
+	let resolved = false;
+	let marks;
+	const native = () => {
+		if (!resolved) {
+			resolved = true;
+			marks = spec.generated ? eligibility(parts, spec) : null;
+		}
+		return marks;
+	};
+	if (parts.length === 1 && parts[0].text !== undefined) return rewriteIn(parts[0].text, spec, native, 0);
+	// Each plain span carries its own offset in the actual string, which is what makes a candidate's
+	// answer the same on every projection: the atoms around it only carve that span out of itself.
+	let base = 0;
+	const out = [];
+	for (const part of parts) {
+		if (part.text !== undefined) {
+			out.push(rewriteIn(part.text, spec, native, base));
+			base += part.text.length;
+			continue;
+		}
+		out.push(part.atom);
+		base += part.atom.length;
+	}
+	return out.join("");
 }
 /** Whitespace, for the runs a separator may sit in. */
 const WHITESPACE = /\s/;
@@ -552,31 +1268,72 @@ export function stripScrub(value, spec) {
 		.join("");
 }
 
+/** A parsed rule, kept in the file's order, so the scan and the reporting see the same list. */
+function kept(read, matches) {
+	if (read.error) return read;
+	matches.push(read.rule);
+	return read;
+}
+
 /**
- * One rule entry, or the reason it is not one. A match that already carries an invisible could
- * never match the same way twice, so it is refused rather than quietly never firing.
+ * One rule entry, or the reason it is not one. A match that carries framing syntax this file reserves
+ * could not survive its own rewrite, so it is refused rather than quietly never firing.
  */
 function readRule(value, at, matches) {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return { error: `${at} is not an object` };
 	for (const key of Object.keys(value)) {
-		if (!["match", "action", "text"].includes(key)) return { error: `${at}: ${key} is not one of match, action, text` };
+		if (!RULE_KEYS.includes(key)) return { error: `${at}: ${key} is not one of ${RULE_KEYS.join(", ")}` };
 	}
 	const match = value.match;
 	if (typeof match !== "string" || match.length === 0) return { error: `${at}: match must be a non-empty string` };
-	if (stripInvisible(match) !== match) return { error: `${at}: match already carries an invisible character` };
+	if (!match.isWellFormed()) return { error: `${at}: match is not well-formed Unicode` };
+	// A match may carry an authored invisible of its own — a ZWJ inside an emoji sequence, a ZWNJ inside a
+	// Persian word — and a framed rule transforms that text rather than stripping it, so those stay. What
+	// is refused is the framing syntax this file reserves: a written marker would read as this file's own
+	// work, and a joiner would make the frame boundary ambiguous.
+	if (WRITTEN_MARK.test(match)) return { error: `${at}: match carries a marker this file writes` };
+	if (match.includes(BJOIN)) return { error: `${at}: match carries a joiner` };
 	if (!SCRUB_ACTIONS.includes(value.action)) return { error: `${at}: action must be one of ${SCRUB_ACTIONS.join(", ")}` };
 	if (value.action === "replace") {
+		if (value.delimiters !== undefined || value.select !== undefined || value.steps !== undefined) {
+			return { error: `${at}: replace takes no delimiters, select or steps` };
+		}
 		const text = value.text;
 		if (typeof text !== "string" || text.length === 0) return { error: `${at}: replace needs a non-empty text` };
-		// A marker inside a frame would be stripped on the next pass, so the third pass would differ from
-		// the second. A joiner inside one would make "which joiner is the outer one" a question.
-		if (WRITTEN_MARK.test(text)) return { error: `${at}: replace text carries a marker this file writes` };
-		if (text.includes(BJOIN)) return { error: `${at}: replace text carries a joiner` };
-		const rule = { match, action: "replace", text };
-		matches.push(rule);
-		return { rule };
+		return kept(framedRule(match, "replace", text, { text }, at), matches);
 	}
-	if (value.text !== undefined) return { error: `${at}: ${value.action} takes no text` };
+	if (value.action === "delimiter") {
+		if (value.text !== undefined || value.steps !== undefined) return { error: `${at}: delimiter takes delimiters and select, not text or steps` };
+		const read = readDelimiters(value, at);
+		if (read.error) return { error: read.error };
+		const stream = streamOf(seedOf({ match, delimiters: read.delimiters, select: read.select }));
+		const payload = insertDelimiters(graphemes(match), read.delimiters, read.select, stream).join("");
+		return kept(framedRule(match, "delimiter", payload, { delimiters: read.delimiters, select: read.select, generated: true }, at), matches);
+	}
+	if (value.action === "prandom") {
+		if (value.text !== undefined || value.delimiters !== undefined || value.select !== undefined) {
+			return { error: `${at}: prandom takes steps, not text, delimiters or select` };
+		}
+		const read = readSteps(value, at);
+		if (read.error) return { error: read.error };
+		// The seed is the rule's own literal match plus the pipeline, in the order the file wrote it: the
+		// static parameters and nothing about the request. Each step draws from its own stream, so an earlier
+		// stage's draws can never shift a later stage's.
+		const seed = seedOf({ match, steps: read.steps });
+		let clusters = graphemes(match);
+		for (const [index, step] of read.steps.entries()) {
+			const stream = streamOf(createHash("sha256").update(seed).update(`\u0000${index}`).digest());
+			const stepped = runStep(clusters, step, stream);
+			if (stepped.error) return { error: `${at}: ${stepped.error}` };
+			// The next stage reads the payload as text, not as the clusters this one held: a deletion can let
+			// two clusters meet into one, and splitting that again would edit half a grapheme.
+			clusters = graphemes(stepped.clusters.join(""));
+		}
+		return kept(framedRule(match, "prandom", clusters.join(""), { steps: read.steps, generated: true }, at), matches);
+	}
+	if (value.text !== undefined || value.delimiters !== undefined || value.select !== undefined || value.steps !== undefined) {
+		return { error: `${at}: ${value.action} takes no text, delimiters, select or steps` };
+	}
 	// A rule that cannot write a marker would leave the match exactly as it found it: the footer would
 	// report the slot delivered and the trigger would travel anyway. It is refused rather than kept as
 	// a rule that quietly does nothing.
@@ -603,7 +1360,17 @@ export function parseScrub(text) {
 		parsed = parseYaml(text);
 		if (parsed.error) return { error: parsed.error };
 	}
-	return readDocument(parsed.data);
+	try {
+		return readDocument(parsed.data);
+	} catch (error) {
+		// The one failure a document can cause at load is a pattern the runtime will not compile. It is
+		// reported as a rule-file error, without the pattern itself, so a huge literal does not turn a
+		// rejected file into an exception. Anything else stays a programming error and stays visible.
+		if (error instanceof SyntaxError && /^Invalid regular expression/.test(error.message)) {
+			return { error: "a rule pattern is too large for this runtime's regular-expression compiler" };
+		}
+		throw error;
+	}
 }
 
 function parseYaml(text) {
@@ -635,23 +1402,27 @@ function readDocument(data) {
 		if (read.error) return { error: read.error };
 	}
 	const spec = build(scope, rules);
-	// A replacement that contains a match would be rewritten by another rule on the next pass, so the
-	// output would drift. Brackets stop a replacement from touching its neighbours, and this stops it
-	// from containing one of its own.
+	// `replace` keeps its original conservative validation: a text that contains a match would be rewritten
+	// by another rule if it ever travelled outside a frame. A generated `delimiter` or `prandom` payload may
+	// contain one — a `jitter` stage duplicates a glyph, and the duplicate can read as a match — and that is
+	// safe, because a complete frame is taken out whole before the plain text is scanned, so nothing inside
+	// it is ever found. The check therefore stays with `replace` alone rather than being generalised.
 	for (const rule of spec.rules) {
-		if (rule.action !== "replace") continue;
-		if (spec.anyMatch.test(rule.text)) {
-			return { error: `replace text ${JSON.stringify(rule.text)} contains a match from this file, so a second pass would rewrite it` };
+		if (rule.action === "replace" && spec.anyMatch.test(rule.payload)) {
+			return { error: `replace text ${JSON.stringify(rule.payload)} contains a match from this file, so a second pass would rewrite it` };
 		}
 	}
+	// The inverse is a function only when each payload names one source. Two framed rules whose payloads
+	// fold to one spelling share a frame, so the parser refuses the pair rather than letting the later one
+	// silently own the answer.
 	const named = new Map();
 	for (const rule of spec.rules) {
-		if (rule.action !== "replace") continue;
-		const key = rule.text.toLowerCase();
+		if (!rule.framed) continue;
+		const key = rule.payload.toLowerCase();
 		const taken = named.get(key);
 		if (taken !== undefined) {
 			return {
-				error: `replace text ${JSON.stringify(rule.text)} is used by two rules (${JSON.stringify(taken)} and ${JSON.stringify(rule.match)}), so the strip cannot tell which word it replaced`,
+				error: `payload ${JSON.stringify(rule.payload)} is written by two rules (${JSON.stringify(taken)} and ${JSON.stringify(rule.match)}), so the strip cannot tell which word it replaced`,
 			};
 		}
 		named.set(key, rule.match);
@@ -662,7 +1433,7 @@ function readDocument(data) {
 	// would still report the slot working.
 	for (const [index, rule] of spec.rules.entries()) {
 		for (const other of spec.rules.slice(0, index)) {
-			const test = new RegExp(`^(?:${escapeRegExp(other.match)})$`, "iu");
+			const test = nativeRegExp(`^(?:${escapeRegExp(other.match)})$`, "iu");
 			if (!test.test(rule.match)) continue;
 			return {
 				error: `match ${JSON.stringify(rule.match)} and ${JSON.stringify(other.match)} differ only in case, so one rule would silently replace the other`,

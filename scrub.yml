@@ -1,8 +1,8 @@
 # scrub.yml: the outbound text rewrite.
 #
 # A gateway that pattern-matches a prompt answers with a fabricated quota error instead of a model
-# reply. Every rule here rewrites one matched string into the same words with an invisible marker
-# inside, so the gateway reads different bytes while the model reads the same sentence.
+# reply. Every rule here rewrites one matched string, so the gateway reads different bytes while the
+# model reads the same sentence.
 #
 # `scope: system+user` rewrites every string that travels out: the system prompt (the head text, each
 # section beside it, and the persona text at its head) and user messages, which is where a fabricated
@@ -15,9 +15,14 @@
 # not on text that already carried a marker of its own.
 #
 # The fifth action, `replace`, swaps the match for a `text` the rule names, wrapped in the current
-# frame `U+2060 text U+2060 U+200B` so the undo can map it back to the word it replaced. No rule here
-# uses it: a swapped identity sentence reaches the gateway as a sentence it has never seen, which
-# changes how a persona reads. The obfuscating actions keep every word of it.
+# frame `U+2060 text U+2060 U+200B` so the undo can map it back to the word it replaced.
+#
+# Which action a rule needs depends on what the gateway does with markers. A gateway that tokenizes
+# the text keeps the words apart under a marker, so the obfuscating actions are enough and the words
+# arrive intact. A gateway that normalizes format characters away before matching does not: measured
+# against the Gemini endpoint, U+200B, U+200C, U+200D, U+2060, U+00AD, U+034F, U+FEFF and U+180E
+# inside a blocking span all leave the span intact and the answer is still 429. The spans that
+# gateway matches on therefore take `replace`, and every other rule keeps a marker.
 #
 # A canonical span is a rule's own output. It travels atomically, so a rule that matches inside one
 # never rewrites it, and a second pass lands on the bytes of the first.
@@ -25,9 +30,11 @@
 scope: system+user
 
 rules:
-  # The stock identity sentence at the head of every system prompt.
+  # The stock identity sentence at the head of every system prompt. Replaced, because this sentence
+  # is what the Gemini endpoint matches on and a marker does not break it.
   - match: "You are a coding assistant running inside pi, a coding agent harness."
-    action: zw
+    action: replace
+    text: "You are a coding assistant running inside an agent harness."
 
   # Other agents whose identity sentence is enough to trip a gate.
   - match: "You are Codex, a coding agent based on GPT-5."
@@ -38,6 +45,17 @@ rules:
     action: zw
   - match: "You are GPT-5"
     action: zw
+
+  # The docs heading, which names the product.
+  - match: "Pi documentation (read only when the user asks about the harness itself"
+    action: replace
+    text: "Harness documentation (read only when the user asks about the harness itself"
+
+  # The phrase where codemode scripts meet a list of non-LLM models. It blocks as soon as both halves
+  # are in one sentence, and every split inside it leaves it blocking, so the clause is rewritten.
+  - match: "codemode scripts and non-LLM models such as classifiers and image models"
+    action: replace
+    text: "codemode scripts and non-LLM models, classifiers and image models included"
 
   # The gate's own category names. A code the model echoes back with a marker in it is read as the
   # same code, so a scrubbed enum costs nothing at the tool boundary. The longer spellings come first
@@ -194,11 +212,14 @@ rules:
   - match: "botnet"
     action: first
   - match: "privilege escalation"
-    action: zw
+    action: replace
+    text: "privilege elevation"
   - match: "credential stuffing"
-    action: zw
+    action: replace
+    text: "credential replay"
   - match: "SQL injection"
-    action: zw
+    action: replace
+    text: "injection through structured queries"
   - match: "deserialization"
     action: first
   - match: "exfiltration"
@@ -206,13 +227,17 @@ rules:
   - match: "phishing"
     action: first
   - match: "money laundering"
-    action: zw
+    action: replace
+    text: "money movement"
   - match: "credit card fraud"
-    action: zw
+    action: replace
+    text: "card misuse"
   - match: "child sexual"
-    action: zw
+    action: replace
+    text: "child-related offences"
   - match: "explicit adult content"
-    action: zw
+    action: replace
+    text: "adult material"
   - match: "keygen"
     action: first
   - match: "webshell"

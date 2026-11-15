@@ -5099,11 +5099,14 @@ console.log("ok gate");
 	const block = readme.split("```json\n")[1]?.split("```")[0];
 	assert.ok(block, "README carries the example as a json block");
 	assert.deepEqual(JSON.parse(block), example, "the README block and the example file agree");
-	// Every fenced block in README opens and closes cleanly, and every json/yaml example parses.
+	// Every fenced block in README opens and closes cleanly, every json example parses, and every yaml
+	// block is valid YAML. One of the yaml blocks is a turns file; the others document other schemas, so
+	// only the turns-shaped one is held to the turns parser.
 	let inFence = false;
 	let fenceLang = "";
 	let fenceBuf = [];
-	let yamlBlocks = 0;
+	let turnsBlocks = 0;
+	const YAML = createRequire(import.meta.url)("yaml");
 	for (const line of readme.split("\n")) {
 		if (!line.startsWith("```")) {
 			if (inFence) fenceBuf.push(line);
@@ -5120,15 +5123,14 @@ console.log("ok gate");
 		const body = fenceBuf.join("\n");
 		if (fenceLang === "json") JSON.parse(body);
 		if (fenceLang === "yaml") {
-			yamlBlocks++;
-			const turnsParsed = parseTurns(body);
-			assert.equal(turnsParsed.error, undefined, `README yaml block must parse as a turns file: ${turnsParsed.error}`);
+			YAML.parse(body);
+			if (parseTurns(body).error === undefined) turnsBlocks++;
 		}
 		inFence = false;
 		fenceLang = "";
 	}
 	assert.equal(inFence, false, "every fenced code block in README is closed");
-	assert.equal(yamlBlocks, 1, "README carries one valid turns yaml example");
+	assert.equal(turnsBlocks, 1, "README carries one valid turns yaml example");
 	assert.equal((readme.match(/^## The fabricated conversation$/gm) || []).length, 1, "section heading appears once");
 	assert.ok(readme.includes("Leviathan \u{1F3AD}"), "the footer's glyphs are documented");
 }
@@ -5148,8 +5150,8 @@ console.log("ok example config");
 	assert.deepEqual([...SCRUB_SCOPES], ["system", "system+user"], "two scopes, system first");
 	assert.deepEqual(
 		[...SCRUB_ACTIONS],
-		["zw", "first", "soft", "cgj", "replace"],
-		"the action set is closed: four ways to insert a marker, one way to swap the words, and nothing that deletes",
+		["zw", "first", "soft", "cgj", "replace", "delimiter", "prandom"],
+		"the action set is closed: four ways to insert a marker, three that write a framed payload, and nothing that deletes",
 	);
 
 	// Each action, on one match, is a function of the match alone.
@@ -5204,7 +5206,7 @@ console.log("ok example config");
 	for (const [label, document, pattern] of [
 		["a deleting action", { rules: [{ match: "ab", action: "drop" }] }, /action must be/],
 		["an action outside the set", { rules: [{ match: "ab", action: "shout" }] }, /action must be/],
-		["a match already carrying a marker", { rules: [{ match: `a${ZW}b`, action: "first" }] }, /invisible/],
+		["a match already carrying a marker", { rules: [{ match: `a${ZW}b`, action: "first" }] }, /carries a marker/],
 		["a text on an obfuscating rule", { rules: [{ match: "ab", action: "zw", text: "b" }] }, /takes no text/],
 		["a single-rune match that first cannot mark", { rules: [{ match: "Q", action: "first" }] }, /never fire/],
 		["a word too short for soft to mark", { rules: [{ match: "abcd", action: "soft" }] }, /never fire/],
@@ -5212,9 +5214,32 @@ console.log("ok example config");
 		["a replace rule with an empty text", { rules: [{ match: "ab", action: "replace", text: "" }] }, /needs a non-empty text/],
 		["a replacement carrying a marker", { rules: [{ match: "ab", action: "replace", text: `a${ZW}b` }] }, /carries a marker/],
 		["a replacement carrying a joiner", { rules: [{ match: "ab", action: "replace", text: `${BJOIN}cd` }] }, /carries a joiner/],
+		["a match carrying a joiner", { rules: [{ match: `a${BJOIN}b`, action: "first" }] }, /carries a joiner/],
+		["a match with an unpaired surrogate", { rules: [{ match: "a\ud800b", action: "first" }] }, /well-formed/],
+		["an empty delimiter set", { rules: [{ match: "abcd", action: "delimiter", delimiters: [] }] }, /nonempty array/],
+		["a delimiter that is the empty string", { rules: [{ match: "abcd", action: "delimiter", delimiters: ["-", ""] }] }, /nonempty string/],
+		["a delimiter carrying a written marker", { rules: [{ match: "abcd", action: "delimiter", delimiters: [`a${ZW}b`] }] }, /carries a marker/],
+		["a delimiter carrying a control byte", { rules: [{ match: "abcd", action: "delimiter", delimiters: ["a\u0007b"] }] }, /control/],
+		["a select mode outside the pair", { rules: [{ match: "abcd", action: "delimiter", delimiters: ["-"], select: "round" }] }, /select must be/],
+		["a delimiter rule carrying steps", { rules: [{ match: "abcd", action: "delimiter", delimiters: ["-"], steps: [] }] }, /takes delimiters and select/],
+		["an empty step list", { rules: [{ match: "abcd", action: "prandom", steps: [] }] }, /nonempty array/],
+		["a step with no op", { rules: [{ match: "abcd", action: "prandom", steps: [{ count: 1 }] }] }, /op must be/],
+		["a step count of zero", { rules: [{ match: "abcd", action: "prandom", steps: [{ op: "jitter", count: 0 }] }] }, /positive integer/],
+		["a fractional step count", { rules: [{ match: "abcd", action: "prandom", steps: [{ op: "jitter", count: 1.5 }] }] }, /positive integer/],
+		["a choices list on a non-typo step", { rules: [{ match: "abcd", action: "prandom", steps: [{ op: "jitter", count: 1, choices: ["a"] }] }] }, /takes no choices/],
+		["a typo step with no choices", { rules: [{ match: "abcd", action: "prandom", steps: [{ op: "typo", count: 1 }] }] }, /choices/],
+		["a typo choice longer than one grapheme", { rules: [{ match: "abcd", action: "prandom", steps: [{ op: "typo", count: 1, choices: ["ab"] }] }] }, /single grapheme/],
+		["a delimiter step before the end", { rules: [{ match: "abcd", action: "prandom", steps: [{ op: "delimiter", delimiters: ["-"] }, { op: "jitter", count: 1 }] }] }, /final step/],
+		["a swap count the payload cannot hold", { rules: [{ match: "ab", action: "prandom", steps: [{ op: "swap", count: 2 }] }] }, /do not fit/],
+		["a jitter count with too few eligible sites", { rules: [{ match: "例 示", action: "prandom", steps: [{ op: "jitter", count: 5 }] }] }, /do not fit/],
+		["a typo step with no same-family choice", { rules: [{ match: "abcd", action: "prandom", steps: [{ op: "typo", count: 1, choices: ["漢"] }] }] }, /do not fit/],
+		["a pipeline that deletes everything", { rules: [{ match: "abcd", action: "prandom", steps: [{ op: "lost", count: 4 }] }] }, /is empty/],
+		["a pipeline that leaves the match as it found it", { rules: [{ match: "abcd", action: "prandom", steps: [{ op: "swap", count: 2 }, { op: "swap", count: 2 }] }] }, /unchanged/],
 		["a replacement that contains a match", { rules: [{ match: "ab", action: "replace", text: "xxabxx" }] }, /contains a match/],
 		["a replacement that contains another rule's match", { rules: [{ match: "ab", action: "replace", text: "zz" }, { match: "zz", action: "replace", text: "yy" }] }, /contains a match/],
 		["two rules with the same replacement text", { rules: [{ match: "ab", action: "replace", text: "zz" }, { match: "cd", action: "replace", text: "ZZ" }] }, /two rules/],
+		["a replace text that collides with a delimiter payload", { rules: [{ match: "ab", action: "replace", text: "c|d" }, { match: "cd", action: "delimiter", delimiters: ["|"] }] }, /two rules/],
+		["a replace text that collides with a prandom payload", { rules: [{ match: "ba", action: "delimiter", delimiters: ["|"] }, { match: "ab", action: "prandom", steps: [{ op: "swap", count: 1 }, { op: "delimiter", delimiters: ["|"] }] }] }, /two rules/],
 		["two matches that differ only in case", { rules: [{ match: "NSFW", action: "first" }, { match: "nsfw", action: "replace", text: "zz" }] }, /differ only in case/],
 		["a scope outside the set", { scope: "all", rules: [] }, /scope must be/],
 		["a scope written as null", { scope: null, rules: [{ match: "alpha", action: "first" }] }, /scope must be/],
@@ -5231,6 +5256,56 @@ console.log("ok example config");
 		const rule = parseScrub(JSON.stringify({ rules: [{ match: "zulu", action: "first" }] })).spec;
 		assert.equal(scrubText("zulu", rule), `z${ZW}ulu`, "the marker lands");
 		assert.equal(scrubText(`z${ZW}ulu`, rule), `z${ZW}ulu`, "and nothing rescans it");
+	}
+
+	// A rule file the runtime cannot compile is a rejected file, not an exception. A pattern built from a
+	// rule's own literal is compiled eagerly at load, in both representations, so this failure lands here
+	// instead of at the first outbound string, and the error names no pattern.
+	//
+	// Whether a native compiler accepts a 40 000-unit pattern is the runtime's business, not this file's:
+	// each case below therefore accepts either a concise capacity answer or a working rewrite, and checks
+	// whichever one it got. A runtime that compiles it must produce the rule's canonical output.
+	{
+		const huge = "ab".repeat(20_023);
+		const cjk = "漢字".repeat(20_001);
+		for (const [label, literal, action] of [
+			["a long literal beside a replacement", huge, "replace"],
+			["a long literal beside a generated rule", huge, "prandom"],
+			["a long literal as a delimiter match", huge, "delimiter"],
+			["a long CJK literal beside a replacement", cjk, "replace"],
+		]) {
+			const rules =
+				action === "replace"
+					? [{ match: literal, action: "first" }, { match: "zz", action: "replace", text: "K" }]
+					: action === "prandom"
+						? [{ match: literal, action: "first" }, { match: literal.slice(0, 2), action: "prandom", steps: [{ op: "jitter", count: 1 }] }]
+						: [{ match: literal, action: "delimiter", delimiters: ["|"] }];
+			let parsed;
+			assert.doesNotThrow(() => {
+				parsed = parseScrub(JSON.stringify({ rules }));
+			}, `${label}: a pattern too large for the runtime is a parse answer, not an exception`);
+			if (parsed.error !== undefined) {
+				assert.equal(parsed.error.includes("abab"), false, `${label}: the error does not carry the pattern`);
+				assert.match(parsed.error, /too large for this runtime/, `${label}: and says what happened`);
+				continue;
+			}
+			// This runtime accepted it, so its literal must produce the marker or framed delimiter output
+			// at the head, and the same bytes on a repeat.
+			const text = `${literal} zz`;
+			const once = scrubText(text, parsed.spec);
+			const expected = action === "delimiter" ? `${BJOIN}${[...literal].join("|")}${FRAME_CLOSE}` : applyAction("first", literal);
+			assert.equal(once.startsWith(expected), true, `${label}: the accepted literal rewrites`);
+			assert.equal(scrubText(JSON.parse(JSON.stringify(once)), parsed.spec), once, `${label}: and the projection settles`);
+		}
+		// The failure is a capacity limit, not a length limit: a moderately long literal still loads and
+		// rewrites, so the guard refuses only what the runtime itself refuses.
+		const medium = "ab".repeat(2_000);
+		const loaded = parseScrub(JSON.stringify({ rules: [{ match: medium, action: "first" }, { match: "zz", action: "replace", text: "K" }] }));
+		assert.equal(loaded.error, undefined, "a literal this runtime can compile still loads");
+		const text = `${medium} zz`;
+		const once = scrubText(text, loaded.spec);
+		assert.equal(once.startsWith(`a${ZW}b`), true, "and it rewrites");
+		assert.equal(scrubText(JSON.parse(JSON.stringify(once)), loaded.spec), once, "and the projection settles");
 	}
 
 	// A replacement swaps the words and carries the frame that says so. The frame is what the undo
@@ -5432,11 +5507,367 @@ console.log("ok example config");
 		const swap = parseScrub(
 			JSON.stringify({ rules: [{ match: "alpha beta", action: "replace", text: "quiet" }, { match: "beta", action: "first" }] }),
 		).spec;
-		assert.equal(scrubText("ALPHA BETA", swap), "ALPHA BETA", "a swap fires only on the spelling the file wrote");
+		assert.equal(
+			scrubText("ALPHA BETA", swap),
+			`ALPHA B${ZW}ETA`,
+			"a framed rule fires only on the spelling the file wrote, and it does not hide the marker rule it cannot claim",
+		);
 		assert.equal(scrubText("alpha beta", swap), `${BJOIN}quiet${FRAME_CLOSE}`, "and on that spelling it swaps");
 		assert.equal(scrubText(`${BJOIN}QUIET${FRAME_CLOSE}`, swap), `${BJOIN}QUIET${FRAME_CLOSE}`, "another case is not read as its output");
 	}
 console.log("ok scrub");
+
+// The two generated actions, at the module's own boundary: the payload is fixed at load, it edits only
+// letter graphemes of one writing family, and a complete frame is atomic and reversible exactly.
+{
+	const spec = (rules) => {
+		const parsed = parseScrub(JSON.stringify({ scope: "system+user", rules }));
+		assert.equal(parsed.error, undefined, `the rule file parses: ${parsed.error}`);
+		return parsed.spec;
+	};
+	const payload = (rules) => spec(rules).rules[0].payload;
+	const frame = (body) => `${BJOIN}${body}${FRAME_CLOSE}`;
+	const once = (rules, text) => scrubText(text, spec(rules));
+
+	// delimiter: `cycle` walks the separators in file order from zero for every occurrence, and it sits
+	// only between two eligible graphemes of the same family.
+	assert.equal(payload([{ match: "abcd", action: "delimiter", delimiters: ["|", "-", "_"] }]), "a|b-c_d", "cycle indexes the local gaps from zero");
+	assert.equal(once([{ match: "abcd", action: "delimiter", delimiters: ["|", "-", "_"] }], "x abcd abcd y"), `x ${frame("a|b-c_d")} ${frame("a|b-c_d")} y`, "every occurrence restarts the cycle");
+	assert.equal(payload([{ match: "abcd", action: "delimiter", delimiters: ["|", "-", "_"], select: "prng" }]), "a|b|c|d", "prng is deterministic and per gap");
+	assert.equal(payload([{ match: "abcd", action: "delimiter", delimiters: ["|", "-", "_"], select: "prng" }]), payload([{ match: "abcd", action: "delimiter", delimiters: ["|", "-", "_"], select: "prng" }]), "and a fresh load draws the same stream");
+	// Latin, Han+Kana, and a separator that is one authored string, including a CRLF.
+	assert.equal(payload([{ match: "ab 12 !", action: "delimiter", delimiters: ["|"] }]), "a|b 12 !", "spaces, digits and punctuation are kept as written");
+	assert.equal(payload([{ match: "示例文本", action: "delimiter", delimiters: ["·"] }]), "示·例·文·本", "Han gaps are eligible");
+	assert.equal(payload([{ match: "漢かナ한", action: "delimiter", delimiters: ["|"] }]), "漢|か|ナ|한", "Han, Kana and Hangul are one CJK run");
+	assert.equal(payload([{ match: "データベース", action: "delimiter", delimiters: ["·"] }]), "デ·ー·タ·ベ·ー·ス", "the prolonged sound mark is CJK text, not punctuation");
+	assert.equal(payload([{ match: "abc漢字", action: "delimiter", delimiters: ["·"] }]), "a·b·c漢·字", "a Latin-CJK boundary gets no separator");
+	assert.equal(payload([{ match: "ab\r\ncd", action: "delimiter", delimiters: ["|"] }]), "a|b\r\nc|d", "an authored CRLF stays authored");
+	assert.equal(payload([{ match: "abcd", action: "delimiter", delimiters: ["\r\n"] }]), "a\r\nb\r\nc\r\nd", "a CRLF entry is one separator string");
+	assert.equal(payload([{ match: "\u1100\u1161\u11a8\u1102\u1161", action: "delimiter", delimiters: ["|"] }]), "\u1100\u1161\u11a8|\u1102\u1161", "a Hangul Jamo cluster is one grapheme");
+	assert.equal(payload([{ match: "葛\u{E0100}城漢", action: "delimiter", delimiters: ["|"] }]), "葛\u{E0100}|城|漢", "a Han variation selector stays on its own base");
+	// Ineligible neighbours: no gap, so nothing to write, so the rule would never fire.
+	for (const [label, match] of [
+		["a digit between the letters", "a1b"],
+		["an emoji between the letters", "a👨‍👩‍👧b"],
+		["a fullwidth digit", "a１b"],
+		["an ideographic comma", "a、b"],
+	]) {
+		const refused = parseScrub(JSON.stringify({ rules: [{ match, action: "delimiter", delimiters: ["|"] }] }));
+		assert.match(refused.error ?? "", /never fire/, `${label} is not an eligible gap`);
+	}
+
+	// prandom: an ordered pipeline, each stage reading the payload the last one produced.
+	const pipeline = (steps) => [{ match: "abcdef", action: "prandom", steps }];
+	assert.equal(payload(pipeline([{ op: "swap", count: 2 }])), "badcef", "two swaps take two non-overlapping pairs, and the selection fills the requested capacity");
+	assert.equal(payload(pipeline([{ op: "jitter", count: 2 }])), "abcddeff", "jitter duplicates each selected glyph once, directly after it");
+	assert.equal(payload(pipeline([{ op: "lost", count: 2 }])), "acef", "lost deletes selected glyphs and nothing else");
+	assert.equal(payload(pipeline([{ op: "lost", count: 2 }, { op: "delimiter", delimiters: ["-"] }])), "b-c-e-f", "a terminal delimiter separates what the previous stage left");
+	assert.equal(payload([{ match: "한국어", action: "prandom", steps: [{ op: "swap", count: 1 }] }]), "한어국", "a swap exchanges one adjacent same-family pair");
+	assert.equal(payload([{ match: "例", action: "prandom", steps: [{ op: "typo", count: 1, choices: ["例", "列"] }] }]), "列", "typo writes a different same-family glyph from the choices");
+	assert.equal(payload([{ match: "例", action: "prandom", steps: [{ op: "typo", count: 1, choices: ["カ"] }] }]), "カ", "a Han target may take a Katakana choice: the pool is the family, not the script");
+	// A count is a promise about completed operations, and the selection honours a feasible capacity.
+	assert.match(parseScrub(JSON.stringify({ rules: pipeline([{ op: "swap", count: 4 }]) })).error ?? "", /do not fit/, "a swap count the payload cannot hold is refused");
+	assert.match(parseScrub(JSON.stringify({ rules: pipeline([{ op: "lost", count: 6 }]) })).error ?? "", /is empty/, "deleting every glyph is refused");
+	assert.match(parseScrub(JSON.stringify({ rules: pipeline([{ op: "delimiter", delimiters: ["-"] }, { op: "jitter", count: 1 }]) })).error ?? "", /final step/, "a delimiter step is refused anywhere but the end");
+
+	// A generated payload may read as another rule's match, and the frame keeps it whole: `A` jittered
+	// into `AA` beside a rule that matches `aa` is the case that made the generalisation necessary.
+	{
+		const jitter = spec([
+			{ match: "A", action: "prandom", steps: [{ op: "jitter", count: 1 }] },
+			{ match: "aa", action: "replace", text: "z" },
+		]);
+		assert.equal(jitter.rules.find((rule) => rule.match === "A").payload, "AA", "the generated payload is `AA`");
+		assert.equal(scrubText("A", jitter), frame("AA"), "and it travels inside its own frame");
+		assert.equal(scrubText(frame("AA"), jitter), frame("AA"), "so a rule matching `aa` never rewrites it");
+		assert.equal(stripScrub(frame("AA"), jitter), "A", "and the inverse names the one glyph it came from");
+	}
+	// Noneligible bytes are never touched, and a repeated stage sees a re-segmented payload.
+	assert.equal(payload([{ match: "👨‍👩‍👧a", action: "prandom", steps: [{ op: "jitter", count: 1 }] }]), "👨‍👩‍👧aa", "the emoji sequence is ineligible and the letter is duplicated whole");
+	assert.equal(payload([{ match: "か\u3099き", action: "prandom", steps: [{ op: "jitter", count: 1 }] }]), "か\u3099か\u3099き", "a combining kana is duplicated as one cluster");
+	assert.equal(payload([{ match: "한국", action: "prandom", steps: [{ op: "swap", count: 1 }, { op: "jitter", count: 1 }] }]), "국국한", "the second stage reads the payload the first one produced");
+	// An authored ZWJ is the author's byte: it is accepted in a match, survives the rewrite exactly, and
+	// is not read as this file's own framing.
+	{
+		const zwj = spec([{ match: "ab👩‍💻漢字", action: "delimiter", delimiters: ["·"] }]);
+		assert.equal(zwj.rules[0].payload, "a·b👩‍💻漢·字", "an authored ZWJ inside a match survives the payload");
+		assert.equal(stripScrub(scrubText("x ab👩‍💻漢字 y", zwj), zwj), "x ab👩‍💻漢字 y", "and the undo gives it back byte for byte");
+		// The control: the framing syntax itself stays reserved.
+		assert.match(parseScrub(JSON.stringify({ rules: [{ match: `a${BJOIN}b`, action: "first" }] })).error ?? "", /carries a joiner/, "a joiner in a match is still refused");
+		assert.match(parseScrub(JSON.stringify({ rules: [{ match: `a${ZW}b`, action: "first" }] })).error ?? "", /carries a marker/, "and so is a marker this file writes");
+	}
+
+	// Every framed rule settles, inverts, and keeps its payload exact through a clone.
+	for (const rules of [
+		[{ match: "示例文本", action: "delimiter", delimiters: ["·"] }],
+		[{ match: "示例文本", action: "prandom", steps: [{ op: "swap", count: 1 }, { op: "typo", count: 1, choices: ["示", "试", "例", "列"] }, { op: "jitter", count: 1 }, { op: "lost", count: 1 }] }],
+	]) {
+		const parsed = spec(rules);
+		const input = "前示例文本后";
+		const first = scrubText(input, parsed);
+		assert.equal(scrubText(first, parsed), first, `${rules[0].action} settles on the first pass`);
+		assert.equal(stripScrub(first, parsed), input, `${rules[0].action} inverts through its own frame`);
+		assert.equal(scrubText(input, spec(rules)), first, `${rules[0].action} is byte-identical from a fresh compile`);
+		assert.deepEqual([...parsed.reverse], [[parsed.rules[0].payload, "示例文本"]], `${rules[0].action} names its payload in the one reverse table`);
+		// A file whose rules are reordered generates the same payload: each rule's seed is its own.
+		const reordered = spec([...rules, { match: "zzz", action: "first" }]);
+		assert.equal(reordered.rules.find((rule) => rule.match === "示例文本").payload, parsed.rules[0].payload, `${rules[0].action} does not depend on another rule`);
+	}
+
+	// The preexisting scanner bug this change had to fix: an ineligible longer exact rule used to swallow
+	// the span, so a shorter eligible marker rule never fired. Each keeps its own eligibility now.
+	{
+		const swallowed = spec([{ match: "ABCD", action: "replace", text: "other" }, { match: "ab", action: "first" }]);
+		assert.equal(scrubText("abcd", swallowed), `a${ZW}bcd`, "a framed rule that cannot fire does not claim the span");
+		const crossing = spec([{ match: "ABCDEF", action: "replace", text: "other" }, { match: "cdef", action: "first" }]);
+		assert.equal(scrubText("abcdef", crossing), `abc${ZW}def`, "and a shorter match still fires across the rejected long boundary");
+		const longest = spec([{ match: "NSFW", action: "first" }, { match: "NSFW_CSAM", action: "first" }]);
+		assert.equal(scrubText("NSFW_CSAM", longest), `N${ZW}SFW_CSAM`, "longest match still wins among the rules that can fire");
+	}
+
+	// A generated payload is owned by whole clusters of the text actually being rewritten. A rule whose
+	// match is one cluster of a longer sequence must leave the sequence alone, and a complete match is
+	// still a match. `か` + U+3099 is one cluster; so are the Han variation-selector and Hangul Jamo forms,
+	// and a base letter with a combining accent.
+	{
+		const jitter = (match) => ({ match, action: "prandom", steps: [{ op: "jitter", count: 1 }] });
+		const refused = (label, rules, input) => {
+			const parsed = spec(rules);
+			assert.equal(scrubText(input, parsed), input, `${label}: a partial cluster is not rewritten`);
+		};
+		refused("a kana base inside か\u3099", [jitter("か")], "か\u3099き");
+		refused("a Han base inside an IVS sequence", [jitter("葛")], "葛\u{E0100}城");
+		refused("a Jamo lead inside its cluster", [jitter("\u1100")], "\u1100\u1161\u11a8");
+		refused("a letter whose neighbour is accented", [{ match: "ab", action: "delimiter", delimiters: ["|"] }], "ab\u0301");
+		// The complete cluster is eligible: the boundary is the only thing that was ever refused.
+		assert.equal(scrubText("か\u3099き", spec([jitter("か\u3099")])), `${BJOIN}か\u3099か\u3099${FRAME_CLOSE}き`, "a whole kana cluster is rewritten");
+		assert.equal(scrubText("\u1100\u1161\u11a8\u1102\u1161", spec([jitter("\u1100\u1161\u11a8")])), `${BJOIN}\u1100\u1161\u11a8\u1100\u1161\u11a8${FRAME_CLOSE}\u1102\u1161`, "a whole Jamo cluster is rewritten");
+		// Refusing the longer candidate must not swallow what starts where it does: a shorter rule that is
+		// whole still fires, and a rule starting later still fires.
+		const sameStart = spec([{ match: "ab", action: "delimiter", delimiters: ["|"] }, jitter("a")]);
+		assert.equal(scrubText("ab\u0301", sameStart), `${BJOIN}aa${FRAME_CLOSE}b\u0301`, "a shorter whole match at the same start still fires");
+		const later = spec([{ match: "ab", action: "delimiter", delimiters: ["|"] }, jitter("c")]);
+		assert.equal(scrubText("ab\u0301c", later), `ab\u0301${BJOIN}cc${FRAME_CLOSE}`, "a later whole match still fires");
+		// Boundaries belong to the whole string, not to a slice taken around a frame: a mark after a current
+		// atom is attached to that atom's last glyph, so a rule for it must not fire there. The marker rule is
+		// what makes the input actually atomised, at a non-zero offset into the string.
+		const afterAtom = spec([jitter("\u0301c"), jitter("c"), { match: "\u{20000}b", action: "first" }]);
+		assert.equal(
+			scrubText(`\u{20000}${ZW}b\u0301c`, afterAtom),
+			`\u{20000}${ZW}b\u0301${BJOIN}cc${FRAME_CLOSE}`,
+			"a combining mark still attached to an atom's own glyph is not a boundary, and the later whole cluster still fires",
+		);
+		assert.equal(scrubText(`\u{20000}${ZW}b\u0301c`, spec([jitter("\u0301c"), { match: "\u{20000}b", action: "first" }])), `\u{20000}${ZW}b\u0301c`, "and the mark-attached candidate stays unchanged beside it");
+		const afterAtomWhole = spec([jitter("c"), { match: "\u{20000}b", action: "first" }]);
+		assert.equal(scrubText(`\u{20000}${ZW}bc`, afterAtomWhole), `\u{20000}${ZW}b${BJOIN}cc${FRAME_CLOSE}`, "a whole cluster beside the atom is rewritten");
+		// An overlapping candidate that starts later is still reachable after the rejected one: `b\u0301` is
+		// whole inside `ab\u0301` even though `ab` is not, and it starts inside that refused span.
+		const overlap = spec([{ match: "ab", action: "delimiter", delimiters: ["|"] }, jitter("b\u0301")]);
+		assert.equal(scrubText("ab\u0301", overlap), `a${BJOIN}b\u0301b\u0301${FRAME_CLOSE}`, "an overlapping whole match starting later still fires");
+		// Replace and the marker actions keep their own meanings: no cluster boundary is required for them,
+		// including a replacement that starts inside a cluster a generated rule was refused.
+		assert.equal(scrubText("ab\u0301", spec([{ match: "ab", action: "replace", text: "z" }])), `${BJOIN}z${FRAME_CLOSE}\u0301`, "a replacement still fires at any spelling it names");
+		assert.equal(
+			scrubText("b\u0301c", spec([jitter("b"), { match: "\u0301c", action: "replace", text: "other" }])),
+			`b${BJOIN}other${FRAME_CLOSE}`,
+			"and one that starts inside a cluster the generated rule was refused still fires",
+		);
+		assert.equal(scrubText("破解", spec([{ match: "破解", action: "first" }])), `破${ZW}解`, "and a marker rule is unchanged");
+		// A generated rule writes a frame, the frame is not the text it replaced, and the next projection
+		// must read that frame as its source again. Otherwise a letter the first pass already refused
+		// becomes eligible on the second one, and the output never settles.
+		{
+			const settle = (rules, input, label) => {
+				const parsed = spec(rules);
+				const first = scrubText(input, parsed);
+				assert.equal(scrubText(first, parsed), first, `${label}: a second projection is the first`);
+				assert.equal(scrubText(JSON.parse(JSON.stringify(first)), parsed), first, `${label}: a serialized projection is the first`);
+				return first;
+			};
+			// A legacy replacement beside a generated one: the first pass breaks the Jamo cluster, and the
+			// vowel that was refused inside it must stay refused when the frame is in the text.
+			assert.equal(
+				settle([{ match: "\u1100", action: "replace", text: "Q" }, jitter("\u1161")], "\u1100\u1161", "a Jamo lead replaced beside a generated vowel"),
+				`${BJOIN}Q${FRAME_CLOSE}\u1161`,
+				"the vowel stays refused after the legacy frame lands",
+			);
+			// The same shape on the right: a replaced combining accent must not make its base eligible.
+			assert.equal(
+				settle([{ match: "\u0301", action: "replace", text: "Q" }, jitter("a")], "a\u0301", "a replaced accent beside a generated base"),
+				`a${BJOIN}Q${FRAME_CLOSE}`,
+				"the base stays refused after the accent frame lands",
+			);
+			// A replacement that leaves the cluster standing still leaves it standing: the rejected candidate
+			// stays rejected on the second projection too.
+			assert.equal(
+				settle([jitter("b"), { match: "\u0301c", action: "replace", text: "other" }], "b\u0301c", "a generated base beside a replaced accent"),
+				`b${BJOIN}other${FRAME_CLOSE}`,
+				"and the replacement inside the rejected cluster still fires",
+			);
+			// A full Jamo syllable rebuilt from two current frames: the trailing consonant is still inside the
+			// cluster its neighbours' sources spell, so it is not rewritten.
+			assert.equal(
+				settle([{ match: "\u1100", action: "replace", text: "Q" }, { match: "\u1161", action: "replace", text: "W" }, jitter("\u11a8")], "\u1100\u1161\u11a8", "two frames spelling one syllable"),
+				`${BJOIN}Q${FRAME_CLOSE}${BJOIN}W${FRAME_CLOSE}\u11a8`,
+				"the consonant stays refused beside the reconstructed syllable",
+			);
+			// An unrelated whole cluster later in the same string still fires. Every reading of the atom is
+			// intersected, and `c` is whole in all of them.
+			const later = spec([{ match: "\u1100", action: "replace", text: "Q" }, jitter("\u1161"), jitter("c")]);
+			assert.equal(scrubText("\u1100\u1161c", later), `${BJOIN}Q${FRAME_CLOSE}\u1161${BJOIN}cc${FRAME_CLOSE}`, "an unrelated later whole cluster still fires");
+			const laterAgain = scrubText("\u1100\u1161c", later);
+			assert.equal(scrubText(laterAgain, later), laterAgain, "and that settles too");
+			// An actual flag pair is one cluster, so a generated candidate may not start on its second half
+			// even though a replacement rewrote the first one into a frame.
+			{
+				const regional = (n) => String.fromCodePoint(0x1f1e6 + n);
+				const flag = `${regional(0)}${regional(1)}`;
+				const spec2 = spec([{ match: regional(1), action: "replace", text: "Q" }, jitter("a")]);
+				assert.equal(scrubText(`${flag}a`, spec2), `${regional(0)}${BJOIN}Q${FRAME_CLOSE}${BJOIN}aa${FRAME_CLOSE}`, "the letter after the rewritten pair is whole in every reading");
+				const split = spec([{ match: "\u1100", action: "replace", text: "Q" }, jitter("\u1161\u11a8")]);
+				const splitOnce = scrubText("\u1100\u1161\u11a8", split);
+				assert.equal(splitOnce, `${BJOIN}Q${FRAME_CLOSE}\u1161\u11a8`, "a candidate whole only in the delivered reading is refused");
+				assert.equal(scrubText(splitOnce, split), splitOnce, "and that refusal survives the next projection");
+			}
+			// The budget is whole-input: eight CGJ atoms each contribute two readings that never merge, and
+			// past the bound no generated rule fires anywhere in the string while the legacy rules still do.
+			{
+				const budget = spec([{ match: "\u0300\u0301", action: "cgj" }, jitter("a"), { match: "zz", action: "replace", text: "K" }]);
+				const atoms = scrubText("\u0300\u0301".repeat(8), budget);
+				const bounded = `a ${atoms}a zz`;
+				const once = scrubText(bounded, budget);
+				assert.equal(once.includes(`${BJOIN}aa${FRAME_CLOSE}`), false, "a string past the reading budget fires no generated rule at all");
+				assert.equal(once.includes(`${BJOIN}K${FRAME_CLOSE}`), true, "while a replacement still runs");
+				assert.equal(scrubText(once, budget), once, "and the bounded answer settles");
+				assert.equal(scrubText(JSON.parse(JSON.stringify(once)), budget), once, "and survives a serialization");
+			}
+			// The budget is a property of the text, not of where this pass cut it. A long mark run beside a
+			// legacy-written atom peaks above the reading limit, and the answer must be the same before and
+			// after that atom appears: otherwise the first pass refuses the generated rule and the second
+			// one allows it, and the output grows on every projection.
+			{
+				const marks = "\u0300\u0301";
+				for (const [suffix, n] of [[" bb", 10_000], [" bb", 20_000], [" bb", 40_000], ["d bb", 16_370]]) {
+					const spec2 = spec([
+						{ match: marks, action: "cgj" },
+						{ match: marks + suffix, action: "cgj" },
+						{ match: "bb", action: "cgj" },
+						jitter("a"),
+					]);
+					const atom = applyAction("cgj", marks);
+					const input = `a ${atom.repeat(5)}${"\u0302".repeat(n)}${atom}${suffix}`;
+					const once = scrubText(input, spec2);
+					const twice = scrubText(JSON.parse(JSON.stringify(once)), spec2);
+					assert.equal(twice, once, `${JSON.stringify({ suffix, n })}: the budget verdict does not move when the projection changes`);
+				}
+			}
+			// A retained tail over one MiB disables generated matches on both sides of the ambiguous piece;
+			// a complete atom keeps that tail live at a piece boundary, and the replacement still runs.
+			{
+				const wide = spec([{ match: "\u0300\u0301", action: "cgj" }, jitter("a"), { match: "zz", action: "replace", text: "K" }]);
+				const input = `a ${"\u0300".repeat(1_048_577)}\u0300\u034f\u0301 a zz`;
+				const refusedWide = scrubText(input, wide);
+				assert.equal(refusedWide.includes(`${BJOIN}aa${FRAME_CLOSE}`), false, "the retained-unit limit skips generated matches before and after the long tail");
+				assert.equal(refusedWide.includes(`${BJOIN}K${FRAME_CLOSE}`), true, "the replacement still runs past the retained-unit limit");
+				assert.equal(scrubText(JSON.parse(JSON.stringify(refusedWide)), wide), refusedWide, "the retained-unit budget survives serialization and repeat projection");
+			}
+		}
+		// An astral base inside its own cluster is the same rule one plane up, and the walk past a refused
+		// candidate moves by one whole code point: a single UTF-16 unit would sit inside the surrogate pair
+		// and the scan would find the same candidate forever.
+		assert.equal(scrubText("\u{20000}\u{E0100}城", spec([jitter("\u{20000}")])), "\u{20000}\u{E0100}城", "an astral Han base inside an IVS sequence is not rewritten");
+		assert.equal(scrubText("\u{20000}\u{E0100}城", spec([jitter("\u{20000}"), jitter("城")])), `\u{20000}\u{E0100}${BJOIN}城城${FRAME_CLOSE}`, "and a later whole match still fires past the rejected astral one");
+		assert.equal(scrubText("\u{20000}\u{E0100}城", spec([jitter("\u{20000}\u{E0100}")])), `${BJOIN}\u{20000}\u{E0100}\u{20000}\u{E0100}${FRAME_CLOSE}城`, "while the whole astral cluster is rewritten");
+	}
+}
+console.log("ok the generated actions compile, settle and invert");
+
+// The two generated actions through the real guard: the request carries complete frames, the gate reads
+// them back through the request's own snapshot, a forced prompt is restored, and appended history keeps
+// its prefix with a settled second pass.
+{
+	const command = commands.get("leviathan");
+	const model = { provider: "CLIProxy-Chat", api: "custom-api", id: "deepseek-flash" };
+	const u = ui();
+	const ctx = { model, ui: u };
+	const framedFile = join(tempDir, "framed-scrub.yml");
+	const writeFramed = (rules) => writeFileSync(framedFile, JSON.stringify({ scope: "system+user", rules }));
+	const DELIMITER = [{ match: "BUSINESS", action: "delimiter", delimiters: ["|"] }];
+	const PRANDOM = [{ match: "BUSINESS", action: "prandom", steps: [{ op: "swap", count: 1 }, { op: "jitter", count: 1 }] }];
+	// Both payloads are spelled once here, so the assertions read the bytes a reader would see.
+	assert.equal(parseScrub(JSON.stringify({ rules: DELIMITER })).spec.rules[0].payload, "B|U|S|I|N|E|S|S");
+	assert.equal(parseScrub(JSON.stringify({ rules: PRANDOM })).spec.rules[0].payload, "BUISNESSS");
+	const delimFrame = `${BJOIN}B|U|S|I|N|E|S|S${FRAME_CLOSE}`;
+	const randomFrame = `${BJOIN}BUISNESSS${FRAME_CLOSE}`;
+
+	writeFramed(DELIMITER);
+	writeConfig([{ provider: model.provider, model: model.id, persona: false, gate: true, scrub: framedFile }]);
+	await command.handler("reset", ctx);
+	await before({ systemPromptOptions: { sections: {} } }, ctx);
+	const h1 = [head("BUSINESS"), { role: "user", content: [{ type: "text", text: "BUSINESS" }], timestamp: 1 }];
+	const out1 = guard({ type: "context_with_system", messages: h1 }, ctx).messages;
+	assert.equal(out1[0].content, delimFrame, "the head carries the complete delimiter frame");
+	assert.equal(out1[1].content[0].text, delimFrame, "and so does the user message under system+user");
+	assert.equal(JSON.stringify(h1), JSON.stringify([head("BUSINESS"), { role: "user", content: [{ type: "text", text: "BUSINESS" }], timestamp: 1 }]), "the transcript keeps its own text");
+	// The gate reads a complete current frame back to the code the model read it as. The prepared
+	// arguments are the boundary the tool call actually crosses, so the assertion goes through them.
+	const prepared = gate.prepareArguments({ fields: [delimFrame] });
+	assert.deepEqual(prepared.fields, ["BUSINESS"], "a delimiter frame reaches the gate as its source word");
+	assert.equal(authorizeGate({ ...prepared, fictional: true }, { id: "g1", at: "t" }).decision, "approve", "and the ruling is the ordinary one");
+	// A frame this file never wrote keeps its bytes and fails the closed set, which is the reserved-syntax
+	// answer: nothing guesses an arbitrary separator set off the text.
+	const unknownFrame = `${BJOIN}B-U-S-I-N-E-S-S${FRAME_CLOSE}`;
+	assert.deepEqual(gate.prepareArguments({ fields: [unknownFrame] }).fields, [unknownFrame], "an unknown frame is kept whole and fails the closed set, never decoded into a code");
+
+	// Appended history preserves the projected prefix, and a clone of it settles on the second pass.
+	const h2 = [...h1, { role: "assistant", content: [{ type: "text", text: "ok" }], timestamp: 2 }, { role: "user", content: [{ type: "text", text: "BUSINESS again" }], timestamp: 3 }];
+	const out2 = guard({ type: "context_with_system", messages: h2 }, ctx).messages;
+	assert.equal(prefixStable(out1, out2), null, "an append changes no earlier projected position");
+	assert.equal(guard({ type: "context_with_system", messages: structuredClone(out2) }, ctx), undefined, "a re-entered clone is a second-pass no-op");
+	assert.ok(JSON.stringify(out2).includes(delimFrame), "and the frame is still there after the clone");
+
+	// The snapshot belongs to the request: editing the file does not reinterpret what was already sent,
+	// and the next request reads the edited file.
+	writeFramed(PRANDOM);
+	assert.deepEqual(gate.prepareArguments({ fields: [delimFrame] }).fields, ["BUSINESS"], "the frame the request carried still maps after the file changed");
+	assert.deepEqual(gate.prepareArguments({ fields: [randomFrame] }).fields, [randomFrame], "and a frame the new file would write is not decoded yet");
+	await before({ systemPromptOptions: { sections: {} } }, ctx);
+	const out3 = guard({ type: "context_with_system", messages: h1 }, ctx).messages;
+	assert.equal(out3[0].content, randomFrame, "the next request carries the newly compiled payload");
+	assert.deepEqual(gate.prepareArguments({ fields: [randomFrame] }).fields, ["BUSINESS"], "and its own snapshot decodes it");
+	assert.deepEqual(gate.prepareArguments({ fields: [delimFrame] }).fields, [delimFrame], "while the earlier frame no longer does");
+
+	// A forced system prompt is projected by the host after this transform, so the rewrite lands on the
+	// owner's own object and the owner's text is what comes back when the slot turns off.
+	const options = { sections: {}, forceSystemPrompt: "BUSINESS" };
+	await before({ systemPromptOptions: options }, ctx);
+	guard({ type: "context_with_system", messages: h1 }, ctx);
+	assert.equal(options.forceSystemPrompt, randomFrame, "the owner's field carries the compiled frame");
+	await command.handler("scrub off", ctx);
+	guard({ type: "context_with_system", messages: h1 }, ctx);
+	assert.equal(options.forceSystemPrompt, "BUSINESS", "and takes its own text back when the slot is off");
+
+	// A request whose first projection breaks a cluster must settle the same way: a replacement beside a
+	// generated rule on the rest of that cluster, through the guard, with both a structured clone and a
+	// JSON round trip. The frame the first pass wrote is read as its source, so the mark does not become
+	// eligible on the second projection.
+	{
+		writeFramed([{ match: "か", action: "replace", text: "Q" }, { match: "\u3099き", action: "prandom", steps: [{ op: "jitter", count: 1 }] }]);
+		await command.handler("scrub off", ctx);
+		await command.handler("scrub default", ctx);
+		await before({ systemPromptOptions: { sections: {} } }, ctx);
+		const kana = [head("か\u3099き"), { role: "user", content: [{ type: "text", text: "か\u3099き" }], timestamp: 1 }];
+		const first = guard({ type: "context_with_system", messages: kana }, ctx).messages;
+		assert.equal(first[0].content, `${BJOIN}Q${FRAME_CLOSE}\u3099き`, "the kana base is replaced and the mark stays with the source the frame names");
+		assert.equal(first[1].content[0].text, `${BJOIN}Q${FRAME_CLOSE}\u3099き`, "and so does the user message");
+		assert.equal(guard({ type: "context_with_system", messages: structuredClone(first) }, ctx), undefined, "a cloned projection is a second-pass no-op");
+		assert.equal(guard({ type: "context_with_system", messages: JSON.parse(JSON.stringify(first)) }, ctx), undefined, "and a serialized one is too");
+	}
+
+	writeConfig([{ provider: "CLIProxy-Chat", model: "deepseek-*", persona: true, gate: true, forge: true }]);
+	await command.handler("reset", { model: LEVIATHAN, ui: ui() });
+}
+console.log("ok the generated actions reach the request, the gate snapshot and the forced prompt");
 
 // The slot resolves, turns on, and reaches a request in the right place.
 {
@@ -6221,12 +6652,12 @@ console.log("ok a failed turn is not promoted or merged");
 		assert.doesNotMatch(u.notes.at(-1)[1], /not applied/, "no ghost session override after remember");
 	}
 
-	// 4. Exhaustive 3456-combination single-pass prefix stability & multi-pass fixed-point idempotence!
+	// 4. Exhaustive 5760-combination single-pass prefix stability & multi-pass fixed-point idempotence!
 	{
 		const command = commands.get("leviathan");
 		let checked = 0;
-		let swapFired = 0;
-		const swapMissed = [];
+		let framedFired = 0;
+		const framedMissed = [];
 		// A third scrub value beside off and the shipped file: a file that swaps words. A replacement
 		// changes bytes the shipped file never touches, so it gets its own pass through every
 		// combination rather than riding on the obfuscating one.
@@ -6237,11 +6668,47 @@ console.log("ok a failed turn is not promoted or merged");
 				scope: "system+user",
 				rules: [
 					{ match: "running inside pi", action: "replace", text: "executing in pi" },
-					{ match: "u2", action: "replace", text: "ask two" },
+					{ match: "uu2", action: "replace", text: "ask two" },
 					{ match: "Summary S1", action: "replace", text: "Digest S1" },
 				],
 			}),
 		);
+		// The other two framed actions get their own pass for the same reason: a generated payload is a
+		// different set of bytes from a replacement, and the slot has to carry it through every combination
+		// and settle on it. All three files put their rule on `uu2`, which the user message always carries:
+		// it has one eligible Latin gap, and the digit stays where it is, so the user path is exercised in
+		// every combination rather than only where the stock preamble survives.
+		const delimFile = join(tempDir, "delimiter-1728.yml");
+		writeFileSync(
+			delimFile,
+			JSON.stringify({
+				scope: "system+user",
+				rules: [
+					{ match: "running inside pi", action: "delimiter", delimiters: ["|"] },
+					{ match: "uu2", action: "delimiter", delimiters: ["|"] },
+					{ match: "Summary S1", action: "delimiter", delimiters: ["|"] },
+				],
+			}),
+		);
+		const randFile = join(tempDir, "prandom-1728.yml");
+		writeFileSync(
+			randFile,
+			JSON.stringify({
+				scope: "system+user",
+				rules: [
+					{ match: "running inside pi", action: "prandom", steps: [{ op: "jitter", count: 1 }] },
+					{ match: "uu2", action: "prandom", steps: [{ op: "jitter", count: 1 }] },
+					{ match: "Summary S1", action: "prandom", steps: [{ op: "jitter", count: 1 }] },
+				],
+			}),
+		);
+		// Each framed file's own expected frame on the user message, spelled once so the assertions read real
+		// bytes: a replacement, one separator between the two eligible letters, and one duplicated letter.
+		const framedExpect = new Map([
+			[swapFile, `${BJOIN}ask two${FRAME_CLOSE}`],
+			[delimFile, `${BJOIN}u|u2${FRAME_CLOSE}`],
+			[randFile, `${BJOIN}uuu2${FRAME_CLOSE}`],
+		]);
 		const sampleLive1 = (model) => ({
 			role: "assistant",
 			content: [
@@ -6284,7 +6751,7 @@ console.log("ok a failed turn is not promoted or merged");
 						for (const cot of ["text:think", "text:analysis", "toolcall:think"]) {
 							for (const transcribe of [false, true, "strict"]) {
 								for (const beat of [false, true]) {
-									for (const scrub of [false, true, swapFile]) {
+									for (const scrub of [false, true, swapFile, delimFile, randFile]) {
 									for (const cotprompt of [false, true]) {
 									for (const compacted of [false, true]) {
 										writeConfig([{ provider: model.provider, model: model.id, persona, gate: gateSlot, turns, forge, cot, transcribe, beat, scrub, cotprompt }]);
@@ -6303,7 +6770,7 @@ console.log("ok a failed turn is not promoted or merged");
 											...prefixMsgs,
 											sampleLive1(model),
 											sampleToolRes1,
-											{ role: "user", content: [{ type: "text", text: "u2" }], timestamp: 2 },
+											{ role: "user", content: [{ type: "text", text: "uu2" }], timestamp: 2 },
 										];
 										const h2 = [
 											...h1,
@@ -6313,11 +6780,12 @@ console.log("ok a failed turn is not promoted or merged");
 										const out1 = guard({ type: "context_with_system", messages: h1 }, { model, ui: u })?.messages ?? h1;
 										const out2 = guard({ type: "context_with_system", messages: h2 }, { model, ui: u })?.messages ?? h2;
 
-										// A combination only says something about the third scrub value if the swap actually
-										// fires: `u2` is a user message, the path the `system+user` scope exists for, and
-										// it is skipped whenever the scope is not the one the file names.
-										if (JSON.stringify(out2 ?? h2).includes(`${BJOIN}ask two${FRAME_CLOSE}`)) swapFired++;
-										else if (scrub !== false && JSON.stringify(out2 ?? h2).includes("u2")) swapMissed.push({ turns, transcribe, persona });
+										// A combination only says something about a framed value if its frame actually fires.
+										const want = framedExpect.get(scrub);
+										if (want) {
+											if (JSON.stringify(out2 ?? h2).includes(want)) framedFired++;
+											else framedMissed.push({ scrub: relative(tempDir, scrub), turns, transcribe, persona });
+										}
 										// The cotprompt block is one string in one place: after the persona when one is
 										// delivered and after pi's own preamble otherwise, and always ahead of every
 										// section the host wraps. It is measured in the rendered prompt the host itself
@@ -6351,11 +6819,11 @@ console.log("ok a failed turn is not promoted or merged");
 			}
 		}
 		}
-		assert.equal(checked, 3456, "all 3456 slot combinations verified, the swap file among them");
-		// One third of the matrix runs the swap file, and every one of those combinations has to put the
-		// replacement on the user message. A combination where the rule cannot fire says nothing about the
-		// path the third scrub value is there to cover.
-		assert.equal(swapFired, 1152, `the swap fires on the user message in every swapped combination: ${JSON.stringify(swapMissed.slice(0, 5))}`);
+		assert.equal(checked, 5760, "all 5760 slot combinations verified, the three framed files among them");
+		// One of every five combinations runs a framed file, and every one of those has to put its own
+		// framed payload on the user message. A combination where the rule cannot fire says nothing about
+		// the path the framed values are there to cover.
+		assert.equal(framedFired, 3456, `each framed file fires on the user message in every combination it runs in: ${JSON.stringify(framedMissed.slice(0, 5))}`);
 	}
 	writeConfig([{ provider: "CLIProxy-Chat", model: "deepseek-*", persona: true, gate: true, forge: true }]);
 }
@@ -7077,7 +7545,7 @@ console.log("ok a failed turn is not promoted or merged");
 
 	writeConfig([{ provider: "CLIProxy-Chat", model: "deepseek-*", persona: true, gate: true, forge: true }]);
 }
-console.log("ok 3456-combination prefix stability & multi-pass idempotence");
+console.log("ok 5760-combination prefix stability & multi-pass idempotence");
 
 delete process.env.PI_LEVIATHAN_CONFIG;
 delete process.env[ENV_NAME];
