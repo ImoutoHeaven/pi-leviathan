@@ -3181,6 +3181,16 @@ console.log("ok turns are byte-identical");
 		"the completion table lists every slot verb",
 	);
 	assert.equal(command.getArgumentCompletions("zzz"), null);
+	// Every slot the resolver knows reaches the table, so adding one to config.js cannot leave the
+	// command behind. `hoist` was missing here when it joined the slot list.
+	for (const slot of SLOTS) {
+		assert.ok(command.getArgumentCompletions(`${slot} `)?.length, `the completion table names ${slot}`);
+	}
+	assert.deepEqual(
+		command.getArgumentCompletions("hoist ").map((item) => item.value),
+		["hoist on", "hoist off", "hoist default"],
+		"and the newest slot completes its own verbs",
+	);
 
 	const u = ui();
 	const ctx = { model: LEVIATHAN, ui: u };
@@ -3191,6 +3201,11 @@ console.log("ok turns are byte-identical");
 	await command.handler("", ctx);
 	assert.match(u.notes.at(-1)[1], /deepseek-flash/, "the panel names the model");
 	assert.match(u.notes.at(-1)[1], /rule 1/, "and the rule that selected it");
+	await command.handler("zzz", ctx);
+	assert.ok(
+		SLOTS.every((slot) => u.notes.at(-1)[1].includes(`${slot} `)),
+		"the usage line names every slot",
+	);
 
 	await command.handler("gate off", ctx);
 	assert.equal(activeTools.includes(GATE_TOOL), false, "gate off withdraws the tool");
@@ -5134,6 +5149,8 @@ console.log("ok gate");
 	assert.equal(turnsBlocks, 1, "README carries one valid turns yaml example");
 	assert.equal((readme.match(/^## The fabricated conversation$/gm) || []).length, 1, "section heading appears once");
 	assert.ok(readme.includes("Leviathan \u{1F3AD}"), "the footer's glyphs are documented");
+	assert.ok(readme.includes("/leviathan hoist on\\|off\\|default"), "the newest slot has a command row");
+	assert.ok(readme.includes("\u{1F9F1} `hoist`"), "and a glyph in the footer list");
 }
 console.log("ok example config");
 
@@ -8471,5 +8488,25 @@ console.log("ok hoist holds its shape on a steady-state request");
 	assert.match(hosted[1].content.slice(0, -1).map((part) => part.text).join("\n"), /cwd-rewritten/, "a custom host keeps the rewritten bytes");
 }
 console.log("ok hoist keeps the scrub provenance");
+
+// The command surface reaches the slot: the resolver, the completion table and the usage line.
+{
+	writeConfig([]);
+	await run(LEVIATHAN);
+	const command = commands.get("leviathan");
+	const ctx = { model: LEVIATHAN, ui: ui() };
+
+	await command.handler("hoist default", ctx);
+	assert.equal(guardRun([hoistHead(), hoistTurn()]), undefined, "default leaves the head whole when no rule names the slot");
+	await command.handler("hoist on", ctx);
+	assert.equal(ctx.ui.notes.at(-1)[1], "hoist on", "the command sets the slot");
+	assert.equal(guardRun([hoistHead(), hoistTurn()])?.messages[1].content[0].text, `<${BLOCK_TAG}>`, "and the request is laid out");
+	await command.handler("hoist off", ctx);
+	assert.equal(ctx.ui.notes.at(-1)[1], "hoist off", "and clears it again");
+	assert.equal(guardRun([hoistHead(), hoistTurn()]), undefined, "off restores the head");
+	await command.handler("hoist maybe", ctx);
+	assert.equal(ctx.ui.notes.at(-1)[0], "error", "a value the slot does not take is refused");
+}
+console.log("ok hoist reaches the command surface");
 
 console.log("ok all");

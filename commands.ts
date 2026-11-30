@@ -16,35 +16,16 @@ type Hooks = {
 	panel: (ctx: any) => string;
 };
 
+/** The values a slot takes besides the switch verbs. Every other slot takes on, off and default. */
+const SLOT_VALUES: Record<string, readonly string[]> = Object.freeze({
+	cot: ["text:think", "toolcall:think", "default"],
+	transcribe: ["on", "off", "strict", "default"],
+});
+const SWITCH_VALUES = Object.freeze(["on", "off", "default"]);
+
+/** The completion table, built from the slot list so a slot the resolver knows is never missing here. */
 const ARGS = [
-	"persona on",
-	"persona off",
-	"persona default",
-	"gate on",
-	"gate off",
-	"gate default",
-	"turns on",
-	"turns off",
-	"turns default",
-	"forge on",
-	"forge off",
-	"forge default",
-	"cot text:think",
-	"cot toolcall:think",
-	"cot default",
-	"transcribe on",
-	"transcribe off",
-	"transcribe strict",
-	"transcribe default",
-	"beat on",
-	"beat off",
-	"beat default",
-	"scrub on",
-	"scrub off",
-	"scrub default",
-	"cotprompt on",
-	"cotprompt off",
-	"cotprompt default",
+	...SLOTS.flatMap((slot) => (SLOT_VALUES[slot] ?? SWITCH_VALUES).map((value) => `${slot} ${value}`)),
 	"inherit keyed",
 	"inherit tree",
 	"inherit none",
@@ -52,8 +33,15 @@ const ARGS = [
 	"reset",
 ];
 
-const USAGE =
-	"persona on|off|<path>|default · gate on|off|default · turns on|off|<path>|default · forge on|off|default · cot <form>:<name>|default · transcribe on|off|strict|default · beat on|off|default · scrub on|off|<path>|default · cotprompt on|off|default · inherit keyed|tree|none · remember · reset";
+/** The usage line, one clause per slot, spelled as the slot actually takes it. */
+const SLOT_USAGE: Record<string, string> = Object.freeze({
+	persona: "persona on|off|<path>|default",
+	turns: "turns on|off|<path>|default",
+	cot: "cot <form>:<name>|default",
+	transcribe: "transcribe on|off|strict|default",
+	scrub: "scrub on|off|<path>|default",
+});
+const USAGE = [...SLOTS.map((slot) => SLOT_USAGE[slot] ?? `${slot} on|off|default`), "inherit keyed|tree|none", "remember", "reset"].join(" · ");
 
 /** The verbs that set one slot, plus the scope key. The first token is lowercased, so a slot's verb
  * compares case-insensitively while its value keeps the case the user typed. */
@@ -69,7 +57,7 @@ function say(ctx: any, text: string, type: "info" | "error" = "info") {
 
 export function registerCommands(pi: any, hooks: Hooks) {
 	pi.registerCommand("leviathan", {
-		description: "Show or set this model's record: persona, gate, turns, forge, cot, transcribe, beat, scrub, cotprompt, inherit, remember, reset",
+		description: `Show or set this model's record: ${SLOTS.join(", ")}, inherit, remember, reset`,
 		getArgumentCompletions: (prefix: string) => {
 			const typed = String(prefix ?? "").trim().toLowerCase();
 			const items = ARGS.filter((value) => value.toLowerCase().startsWith(typed));

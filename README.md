@@ -28,8 +28,9 @@ pi install /path/to/pi-leviathan
 ```
 
 `pi -e ./index.ts` loads the extension for a single run. `index.ts` resolves `prompt.md`, `config.js`,
-`channel.js`, `cot.js`, `gate.js`, `turns.js`, `forge.js`, `scrub.js`, and `commands.ts` from its own
-directory. If `yaml` is missing, `turns` is disabled and the remaining eight slots still work.
+`channel.js`, `cot.js`, `gate.js`, `turns.js`, `forge.js`, `scrub.js`, `hoist.js` and `commands.ts` from
+its own directory. If `yaml` is missing, `turns` is disabled and the shipped `scrub.yml` no longer parses
+(a JSON `scrub` rule file still does); the remaining nine slots keep working.
 
 ## Configure
 
@@ -487,6 +488,7 @@ model in the process tree.
 | `/leviathan beat on\|off\|default` | Stamp visible assistant replies with `[turn <position>]` |
 | `/leviathan scrub on\|off\|<path>\|default` | Rewrite with `scrub.yml`, a custom rule file, or nothing |
 | `/leviathan cotprompt on\|off\|default` | State the cot format in the system prompt, or leave it out |
+| `/leviathan hoist on\|off\|default` | Lay the request out with the wrapped sections in the first turn, or leave the whole prompt at the head |
 | `/leviathan inherit keyed\|tree\|none` | Set child-process inheritance scope |
 | `/leviathan remember` | Prepend this model's complete ten-slot record to `leviathan.json` and apply it |
 | `/leviathan reset` | Clear session overrides and resolve from `leviathan.json` again |
@@ -504,8 +506,8 @@ machines. Running `remember` clears memorized session slot overrides and leaves 
 identical on a repeat call.
 
 The status footer shows active switches in a fixed order: 🎭 `persona`, 🛡️ `gate`, 💬 `turns`,
-⚒️ `forge`, 📝 `transcribe`, 🕑 `beat`, 🪒 `scrub`, 📐 `cotprompt`. `Leviathan 🎭🛡️💬⚒️📝🕑🪒📐`
-indicates all eight are active, `Leviathan ⚒️` indicates `forge` alone, and `Leviathan` indicates all
+⚒️ `forge`, 📝 `transcribe`, 🕑 `beat`, 🪒 `scrub`, 📐 `cotprompt`, 🧱 `hoist`. `Leviathan 🎭🛡️💬⚒️📝🕑🪒📐🧱`
+indicates all nine are active, `Leviathan ⚒️` indicates `forge` alone, and `Leviathan` indicates all
 switches are off. A
 trailing `!` marks a slot that is on but did not do its work: a `persona` or `turns` file that was
 missing, invalid or never reached the request (a called tool blocked by the session allowlist, a
@@ -655,7 +657,7 @@ node check.mjs
 `node check.mjs` tests slot resolution, `PI_LEVIATHAN` inheritance, prompt head projection and stock
 preamble withholding, `remember` writes, gate rulings, YAML turn parsing and splicing, `forge` and
 `transcribe` (`true` and `"strict"`) purity, footer rendering, README examples, and `prompt.md`
-invariants. It runs 5760 slot combinations for prefix stability and fixed-point idempotence, with the
+invariants. It runs 11520 slot combinations for prefix stability and fixed-point idempotence, with the
 `scrub` slot taking five values: off, the shipped file, and custom `replace`, `delimiter` and `prandom`
 files. Marker and replacement matrices check canonical output, exact inversion and marker placement.
 Generated-action cases check Latin/CJK graphemes, operation counts and composition, deterministic
