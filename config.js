@@ -1,8 +1,8 @@
 /**
  * The rule table and the resolver.
  *
- * The record has nine slots and they are independent: `persona`, `gate`, `turns`, `forge`, `cot`,
- * `transcribe`, `beat`, `scrub` and `cotprompt`. Nothing here says "this model is a leviathan": a
+ * The record has ten slots and they are independent: `persona`, `gate`, `turns`, `forge`, `cot`,
+ * `transcribe`, `beat`, `scrub`, `cotprompt` and `hoist`. Nothing here says "this model is a leviathan": a
  * model is whatever its slots resolve to. That is the whole point: a model can carry forge alone, or
  * persona and gate with no turns, and no slot drags another along.
  *
@@ -75,9 +75,9 @@ export const RESERVED_COT_NAMES = Object.freeze([
 ]);
 
 /** The slots, in the order the footer renders them. */
-export const SLOTS = Object.freeze(["persona", "gate", "turns", "forge", "cot", "transcribe", "beat", "scrub", "cotprompt"]);
+export const SLOTS = Object.freeze(["persona", "gate", "turns", "forge", "cot", "transcribe", "beat", "scrub", "cotprompt", "hoist"]);
 /** The switches, which are what a footer glyph and a panel row report as on or off. */
-export const SWITCHES = Object.freeze(["persona", "gate", "turns", "forge", "transcribe", "beat", "scrub", "cotprompt"]);
+export const SWITCHES = Object.freeze(["persona", "gate", "turns", "forge", "transcribe", "beat", "scrub", "cotprompt", "hoist"]);
 /** The slots a session answer may carry. `inherit` is the scope, not a slot. */
 export const SETTINGS_KEYS = Object.freeze([...SLOTS, "inherit"]);
 
@@ -93,7 +93,7 @@ const TRANSCRIBE_ERROR = 'transcribe must be false, true, or "strict"';
  * is off: installing the extension and writing no config changes no request.
  */
 export function emptyRecord() {
-	return { persona: false, gate: false, turns: false, forge: false, cot: DEFAULT_COT, transcribe: false, beat: false, scrub: false, cotprompt: false };
+	return { persona: false, gate: false, turns: false, forge: false, cot: DEFAULT_COT, transcribe: false, beat: false, scrub: false, cotprompt: false, hoist: false };
 }
 
 /**
@@ -158,7 +158,7 @@ function slotSpec(slot, value) {
 	if (slot === "persona") return pathSlot(value, DEFAULT_PROMPT);
 	if (slot === "turns") return pathSlot(value, DEFAULT_TURNS);
 	if (slot === "scrub") return pathSlot(value, DEFAULT_SCRUB);
-	if (slot === "gate" || slot === "forge" || slot === "beat" || slot === "cotprompt") return plainSlot(value);
+	if (slot === "gate" || slot === "forge" || slot === "beat" || slot === "cotprompt" || slot === "hoist") return plainSlot(value);
 	if (slot === "transcribe") return transcribeSlot(value);
 	const cot = cotSpec(value);
 	return cot ? { spec: cotLabel(cot) } : null;
@@ -246,7 +246,7 @@ export function parseConfig(text, dir) {
 	if (!data || typeof data !== "object" || Array.isArray(data)) return { error: "not an object" };
 	for (const key of Object.keys(data)) {
 		if (!CONFIG_KEYS.includes(key)) {
-			const hint = key === "mode" || key === "prompt" || key === "forgeMaxChars" || key === "cotTag" ? " (the record has persona, gate, turns, forge, cot, transcribe, beat, scrub and cotprompt)" : "";
+			const hint = key === "mode" || key === "prompt" || key === "forgeMaxChars" || key === "cotTag" ? " (the record has persona, gate, turns, forge, cot, transcribe, beat, scrub, cotprompt and hoist)" : "";
 			return { error: `${key} is not a config key (${CONFIG_KEYS.join(", ")})${hint}` };
 		}
 	}

@@ -8,7 +8,8 @@
 		"transcribe": false,
 		"beat": false,
 		"scrub": false,
-		"cotprompt": false
+		"cotprompt": false,
+		"hoist": false
 	},
 	"inherit": "keyed",
 	"rules": [
@@ -22,7 +23,8 @@
 			"transcribe": true,
 			"beat": true,
 			"scrub": true,
-			"cotprompt": true
+			"cotprompt": true,
+			"hoist": true
 		},
 		{
 			"provider": "deepseek",

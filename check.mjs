@@ -14,6 +14,7 @@ import { loadTurns, parseTurns, toMessages } from "./turns.js";
 import { forgeHistory, forgeOne, isSameModel, ownCot, prefixStable } from "./forge.js";
 import { applyAction, BJOIN, CGJ, FRAME_CLOSE, guidanceAligned, parseScrub, personaAligned, personaWitness, SCRUB_ACTIONS, SCRUB_SCOPES, scrubMessages, scrubText, SHY, stripScrub, stripWritten, ZW } from "./scrub.js";
 import { COT_ACK, beatClear, beatHistory, beatOne, beatText, cotPair, fenced as carriesCot, opensWith, splitTurn, stripTags, transcribeHistory, transcribeOne } from "./cot.js";
+import { BLOCK_TAG, KEPT_SECTION, hoistSections } from "./hoist.js";
 
 /** A cot spec, as the config parses one. */
 const TEXT_THINK = { form: "text", name: "think" };
@@ -232,14 +233,14 @@ assert.equal(globMatch("glm-5.3", "glm-5x3"), false);
 	assert.equal(bare.config.inherit, "keyed");
 	assert.equal(bare.config.dir, "/cfg");
 	assert.deepEqual(emptyConfig("/cfg").default, {}, "and neither does the empty config");
-	assert.deepEqual(emptyRecord(), { persona: false, gate: false, turns: false, forge: false, cot: "text:think", transcribe: false, beat: false, scrub: false, cotprompt: false });
+	assert.deepEqual(emptyRecord(), { persona: false, gate: false, turns: false, forge: false, cot: "text:think", transcribe: false, beat: false, scrub: false, cotprompt: false, hoist: false });
 	const resolved = resolveMode(bare.config, { provider: "any", id: "model" });
 	assert.deepEqual(
-		{ persona: resolved.persona, gate: resolved.gate, turns: resolved.turns, forge: resolved.forge, cot: resolved.cot, transcribe: resolved.transcribe, beat: resolved.beat, scrub: resolved.scrub, cotprompt: resolved.cotprompt },
+		{ persona: resolved.persona, gate: resolved.gate, turns: resolved.turns, forge: resolved.forge, cot: resolved.cot, transcribe: resolved.transcribe, beat: resolved.beat, scrub: resolved.scrub, cotprompt: resolved.cotprompt, hoist: resolved.hoist },
 		emptyRecord(),
 		"every slot falls through to the built-in record",
 	);
-	assert.deepEqual(resolved.sources, { persona: "builtin", gate: "builtin", turns: "builtin", forge: "builtin", cot: "builtin", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin" });
+	assert.deepEqual(resolved.sources, { persona: "builtin", gate: "builtin", turns: "builtin", forge: "builtin", cot: "builtin", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin", hoist: "builtin" });
 	assert.equal(resolved.ruleIndex, -1);
 }
 
@@ -261,11 +262,11 @@ assert.equal(globMatch("glm-5.3", "glm-5x3"), false);
 	assert.equal(config.error, undefined);
 	const one = resolveMode(config, { provider: "a", id: "one" });
 	assert.deepEqual(
-		{ persona: one.persona, gate: one.gate, turns: one.turns, forge: one.forge, cot: one.cot, transcribe: one.transcribe, beat: one.beat, scrub: one.scrub, cotprompt: one.cotprompt },
-		{ persona: DEFAULT_PROMPT, gate: true, turns: false, forge: false, cot: "text:think", transcribe: false, beat: false, scrub: false, cotprompt: false },
+		{ persona: one.persona, gate: one.gate, turns: one.turns, forge: one.forge, cot: one.cot, transcribe: one.transcribe, beat: one.beat, scrub: one.scrub, cotprompt: one.cotprompt, hoist: one.hoist },
+		{ persona: DEFAULT_PROMPT, gate: true, turns: false, forge: false, cot: "text:think", transcribe: false, beat: false, scrub: false, cotprompt: false, hoist: false },
 		"a rule that names gate leaves the other six to the layers below it",
 	);
-	assert.deepEqual(one.sources, { persona: "default", gate: "rule", turns: "builtin", forge: "builtin", cot: "default", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin" });
+	assert.deepEqual(one.sources, { persona: "default", gate: "rule", turns: "builtin", forge: "builtin", cot: "default", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin", hoist: "builtin" });
 
 	const two = resolveMode(config, { provider: "a", id: "two" });
 	assert.deepEqual(
@@ -273,7 +274,7 @@ assert.equal(globMatch("glm-5.3", "glm-5x3"), false);
 		{ persona: DEFAULT_PROMPT, gate: false, turns: DEFAULT_TURNS, forge: true },
 		"a rule that names turns and forge leaves persona and gate alone",
 	);
-	assert.deepEqual(two.sources, { persona: "default", gate: "builtin", turns: "rule", forge: "rule", cot: "default", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin" });
+	assert.deepEqual(two.sources, { persona: "default", gate: "builtin", turns: "rule", forge: "rule", cot: "default", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin", hoist: "builtin" });
 
 	const three = resolveMode(config, { provider: "a", id: "three" });
 	assert.equal(three.persona, false, "a rule turns a slot off that the file turned on");
@@ -296,7 +297,7 @@ assert.equal(globMatch("glm-5.3", "glm-5x3"), false);
 		"/cfg",
 	).config;
 	const x = resolveMode(moved, { provider: "a", id: "x" });
-	assert.deepEqual({ ...x.sources }, { persona: "default", gate: "rule", turns: "default", forge: "default", cot: "builtin", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin" });
+	assert.deepEqual({ ...x.sources }, { persona: "default", gate: "rule", turns: "default", forge: "default", cot: "builtin", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin", hoist: "builtin" });
 	assert.equal(x.gate, false);
 }
 console.log("ok record resolution");
@@ -3379,7 +3380,7 @@ console.log("ok remember refuses a file it cannot read whole");
 	const write = (data) => writeFileSync(configFile, JSON.stringify(data, null, "\t"));
 	const read = () => JSON.parse(readFileSync(configFile, "utf8"));
 	const resolved = () => resolveMode(parseConfig(readFileSync(configFile, "utf8"), tempDir).config, LEVIATHAN);
-	const slots = (rule) => ({ persona: rule.persona, gate: rule.gate, turns: rule.turns, forge: rule.forge, cot: rule.cot, transcribe: rule.transcribe, beat: rule.beat, scrub: rule.scrub, cotprompt: rule.cotprompt });
+	const slots = (rule) => ({ persona: rule.persona, gate: rule.gate, turns: rule.turns, forge: rule.forge, cot: rule.cot, transcribe: rule.transcribe, beat: rule.beat, scrub: rule.scrub, cotprompt: rule.cotprompt, hoist: rule.hoist });
 
 	// A wildcard in force: the exact rule takes its values and moves in front of it.
 	const custom = join(tempDir, "custom.md");
@@ -3395,7 +3396,7 @@ console.log("ok remember refuses a file it cannot read whole");
 	assert.equal(data.rules.length, 2, "the exact rule mounts in front of the wildcard, which is kept");
 	assert.equal(data.rules[0].provider, "CLIProxy-Chat", "the rule is written for the live model, literally");
 	assert.equal(data.rules[0].model, "deepseek-flash", "and never with a pattern");
-	assert.deepEqual(slots(data.rules[0]), { persona: custom, gate: true, turns: false, forge: true, cot: "text:reasoning", transcribe: false, beat: false, scrub: false, cotprompt: false });
+	assert.deepEqual(slots(data.rules[0]), { persona: custom, gate: true, turns: false, forge: true, cot: "text:reasoning", transcribe: false, beat: false, scrub: false, cotprompt: false, hoist: false });
 	assert.equal(data.default.persona, false, "the file's default is left alone");
 	assert.equal(resolved().ruleIndex, 0, "and the model now resolves through the new rule");
 
@@ -3427,7 +3428,7 @@ console.log("ok remember refuses a file it cannot read whole");
 	await command.handler("transcribe strict", ctx);
 	await command.handler("remember", ctx);
 	data = read();
-	assert.deepEqual(slots(data.rules[0]), { persona: true, gate: true, turns: true, forge: true, cot: "text:reasoning", transcribe: "strict", beat: false, scrub: false, cotprompt: false }, "session on values normalize to portable true and strict persists");
+	assert.deepEqual(slots(data.rules[0]), { persona: true, gate: true, turns: true, forge: true, cot: "text:reasoning", transcribe: "strict", beat: false, scrub: false, cotprompt: false, hoist: false }, "session on values normalize to portable true and strict persists");
 	assert.equal(ENV_NAME in process.env, false, "empty session override is cleared from env after remember (#15)");
 
 	// A slot that named the shipped file keeps saying `true` rather than the path it resolved to.
@@ -3444,7 +3445,7 @@ console.log("ok remember refuses a file it cannot read whole");
 	await command.handler("remember", ctx);
 	data = read();
 	assert.equal(data.rules.length, 2, "a rule is added in front of the one that did not match");
-	assert.deepEqual(slots(data.rules[0]), { persona: false, gate: false, turns: false, forge: false, cot: "text:think", transcribe: false, beat: false, scrub: false, cotprompt: false });
+	assert.deepEqual(slots(data.rules[0]), { persona: false, gate: false, turns: false, forge: false, cot: "text:think", transcribe: false, beat: false, scrub: false, cotprompt: false, hoist: false });
 	assert.equal(data.rules[1].persona, true, "and the rule that did not match is untouched");
 
 	writeConfig([{ provider: "CLIProxy-Chat", model: "deepseek-*", persona: true, gate: true, forge: true }]);
@@ -3632,7 +3633,7 @@ console.log("ok remember refuses a broken file");
 	await command.handler("reset", { model: LEVIATHAN, ui: u });
 	assert.equal(
 		u.notes.at(-1)[1],
-		"leviathan reset (config: persona off, gate off, turns off, forge off, cot text:think, transcribe off, beat off, scrub off, cotprompt off)",
+		"leviathan reset (config: persona off, gate off, turns off, forge off, cot text:think, transcribe off, beat off, scrub off, cotprompt off, hoist off)",
 		"a model no rule names gets the built-in record",
 	);
 	writeConfig([{ provider: "CLIProxy-Chat", model: "deepseek-*", persona: true, gate: true, forge: true }]);
@@ -5894,7 +5895,7 @@ console.log("ok the generated actions reach the request, the gate snapshot and t
 	assert.ok(out?.messages, "the slot alone reaches the request with no other slot on");
 	assert.ok(!out.messages[0].sections[PREAMBLE].includes("running inside pi"), "the stock sentence travels rewritten");
 	assert.equal(out.messages[0].sections.cwd, "C", "a section with no match is untouched");
-	const marks = { persona: "\u{1F3AD}", gate: "\u{1F6E1}\u{FE0F}", turns: "\u{1F4AC}", forge: "\u2692\u{FE0F}", transcribe: "\u{1F4DD}", beat: "\u{1F551}", scrub: "\u{1FA92}", cotprompt: "\u{1F4D0}" };
+	const marks = { persona: "\u{1F3AD}", gate: "\u{1F6E1}\u{FE0F}", turns: "\u{1F4AC}", forge: "\u2692\u{FE0F}", transcribe: "\u{1F4DD}", beat: "\u{1F551}", scrub: "\u{1FA92}", cotprompt: "\u{1F4D0}", hoist: "\u{1F9F1}" };
 	assert.equal(statusOf(lastStatus(u)).body, marks.scrub, "the footer names the slot");
 	assert.equal(guard({ type: "context_with_system", messages: out.messages }, { model, ui: u }), undefined, "and a second pass is a no-op");
 
@@ -6753,8 +6754,9 @@ console.log("ok a failed turn is not promoted or merged");
 								for (const beat of [false, true]) {
 									for (const scrub of [false, true, swapFile, delimFile, randFile]) {
 									for (const cotprompt of [false, true]) {
+									for (const hoist of [false, true]) {
 									for (const compacted of [false, true]) {
-										writeConfig([{ provider: model.provider, model: model.id, persona, gate: gateSlot, turns, forge, cot, transcribe, beat, scrub, cotprompt }]);
+										writeConfig([{ provider: model.provider, model: model.id, persona, gate: gateSlot, turns, forge, cot, transcribe, beat, scrub, cotprompt, hoist }]);
 										await before({ systemPromptOptions: { sections: {} } }, { model, ui: u });
 
 										const prefixMsgs = compacted
@@ -6791,24 +6793,32 @@ console.log("ok a failed turn is not promoted or merged");
 										// section the host wraps. It is measured in the rendered prompt the host itself
 										// produces, not in the fields behind it.
 										const rendered = hostText(out1[0]);
-										const place = JSON.stringify({ persona, cotprompt, cot, scrub, compacted });
-										assert.ok(rendered.includes(NATIVE_CWD), `the host wraps the fixture's own cwd section: ${place}`);
-										if (cotprompt) {
-											const block = cotBlock(cot);
-											assert.equal(rendered.split(block).length - 1, 1, `the block appears once: ${place}`);
-											const blockAt = rendered.indexOf(block);
-											// Something the request already carried sits ahead of it: the persona when one is
-											// delivered, pi's own preamble sentence otherwise. Either way it leads the first section
-											// the host wraps.
-											assert.ok(blockAt > 0, `the block follows the persona or the preamble: ${place}`);
-											assert.ok(blockAt < rendered.indexOf(NATIVE_CWD), `the block leads every wrapped section: ${place}`);
+										const place = JSON.stringify({ persona, cotprompt, cot, scrub, hoist, compacted });
+										// The hoist slot is the only one that moves the wrapped sections: with it on they leave the
+										// head for the conversation, and with it off the host renders them at the head.
+										const carried = JSON.stringify(out1);
+										const carriedText = NATIVE_CWD.replace(/\n/g, "\\n");
+										if (hoist) {
+										assert.equal(rendered.includes(NATIVE_CWD), false, `the hoisted head carries no wrapped section: ${place}`);
+										assert.ok(carried.includes(carriedText), `the hoisted block carries the section verbatim: ${place}`);
+										assert.deepEqual(Object.keys(out1[0].sections ?? {}).filter((name) => name !== PREAMBLE), [], `the head keeps only the preamble section: ${place}`);
 										} else {
-											assert.equal(rendered.includes("Reasoning format:"), false, `no block when the slot is off: ${place}`);
+										assert.ok(rendered.includes(NATIVE_CWD), `the host wraps the fixture's own cwd section: ${place}`);
 										}
-										assert.equal(prefixStable(out1, out2), null, `prefix unstable for combo ${JSON.stringify({ persona, gateSlot, turns, forge, cot, transcribe, beat, scrub, cotprompt, compacted })}`);
+										if (cotprompt) {
+										const block = cotBlock(cot);
+										assert.equal(rendered.split(block).length - 1, 1, `the block appears once: ${place}`);
+										const blockAt = rendered.indexOf(block);
+										assert.ok(blockAt > 0, `the block follows the persona or the preamble: ${place}`);
+										if (!hoist) assert.ok(blockAt < rendered.indexOf(NATIVE_CWD), `the block leads every wrapped section: ${place}`);
+										} else {
+										assert.equal(rendered.includes("Reasoning format:"), false, `no block when the slot is off: ${place}`);
+										}
+										assert.equal(prefixStable(out1, out2), null, `prefix unstable for combo ${JSON.stringify({ persona, gateSlot, turns, forge, cot, transcribe, beat, scrub, cotprompt, hoist, compacted })}`);
 										const secondPass = guard({ type: "context_with_system", messages: out2 }, { model, ui: u });
-										assert.equal(secondPass, undefined, `second pass drifted for combo ${JSON.stringify({ persona, gateSlot, turns, forge, cot, transcribe, beat, scrub, cotprompt, compacted })}`);
+										assert.equal(secondPass, undefined, `second pass drifted for combo ${JSON.stringify({ persona, gateSlot, turns, forge, cot, transcribe, beat, scrub, cotprompt, hoist, compacted })}`);
 										checked++;
+									}
 									}
 									}
 								}
@@ -6819,11 +6829,11 @@ console.log("ok a failed turn is not promoted or merged");
 			}
 		}
 		}
-		assert.equal(checked, 5760, "all 5760 slot combinations verified, the three framed files among them");
+		assert.equal(checked, 11520, "all 11520 slot combinations verified, the three framed files among them");
 		// One of every five combinations runs a framed file, and every one of those has to put its own
 		// framed payload on the user message. A combination where the rule cannot fire says nothing about
 		// the path the framed values are there to cover.
-		assert.equal(framedFired, 3456, `each framed file fires on the user message in every combination it runs in: ${JSON.stringify(framedMissed.slice(0, 5))}`);
+		assert.equal(framedFired, 6912, `each framed file fires on the user message in every combination it runs in: ${JSON.stringify(framedMissed.slice(0, 5))}`);
 	}
 	writeConfig([{ provider: "CLIProxy-Chat", model: "deepseek-*", persona: true, gate: true, forge: true }]);
 }
@@ -7545,7 +7555,7 @@ console.log("ok a failed turn is not promoted or merged");
 
 	writeConfig([{ provider: "CLIProxy-Chat", model: "deepseek-*", persona: true, gate: true, forge: true }]);
 }
-console.log("ok 5760-combination prefix stability & multi-pass idempotence");
+console.log("ok 11520-combination prefix stability & multi-pass idempotence");
 
 delete process.env.PI_LEVIATHAN_CONFIG;
 delete process.env[ENV_NAME];
@@ -8292,5 +8302,174 @@ console.log("ok cotprompt at the guard boundary");
 	assert.equal(stripScrub(greekOnce, greek.spec), "SCOPE SCOPE2", "a second exact frame folds nothing either");
 }
 console.log("ok distinct exact replacement frames");
+
+// ---------------------------------------------------------------------------
+// hoist: the tenth slot
+// ---------------------------------------------------------------------------
+const HOIST_SECTIONS = { [PREAMBLE]: STOCK_PREAMBLE, cwd: "<cwd>\nC\n</cwd>", skills: "<skills>\nS\n</skills>" };
+const hoistHead = () => head("", JSON.parse(JSON.stringify(HOIST_SECTIONS)));
+const hoistTurn = (text = "one") => ({ role: "user", content: [{ type: "text", text }], timestamp: 1 });
+const hoistText = (messages) =>
+	messages
+		.map((message) => (typeof message.content === "string" ? message.content : (message.content ?? []).map((part) => part.text ?? "").join("")))
+		.join("\n");
+{
+	writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, hoist: true }]);
+	await run(LEVIATHAN);
+
+	// The head keeps the kept section and its own text; the sections lead the first turn in one block
+	// per section, and tool declarations stay exactly where the transcript puts them.
+	const first = guardRun([hoistHead(), hoistTurn()])?.messages;
+	assert.ok(first, "the layout is applied");
+	assert.deepEqual(first[0].sections, { [PREAMBLE]: STOCK_PREAMBLE }, "the head keeps the preamble section");
+	assert.equal(first[0].content, "", "and its own text is untouched");
+	assert.equal(first.length, 2, "the block never becomes a message of its own");
+	assert.equal(first[1].content[0].text, `<${BLOCK_TAG}>`, "the block opens with its tag");
+	assert.equal(first[1].content.at(-2).text, `</${BLOCK_TAG}>`, "and closes with it");
+	assert.deepEqual(first[1].content.slice(1, -2).map((part) => part.text), ["<cwd>\nC\n</cwd>", "<skills>\nS\n</skills>"], "each section keeps its own block, so no rule can match across a boundary");
+	assert.equal(first[1].content.at(-1).text, "one", "the turn's own text follows the block");
+	assert.equal(guardRun(first), undefined, "the projected request is a fixed point");
+
+	// Idempotence and prefix stability on the slot's own output.
+	assert.equal(hoistSections(first), undefined, "projecting a projection changes nothing");
+	const grown = [...first, { role: "assistant", content: [{ type: "text", text: "a" }], timestamp: 2 }, hoistTurn("two")];
+	const settled = hoistSections(grown);
+	assert.equal(settled, undefined, "a grown projected transcript needs no further layout");
+
+	// A transcript with no user or custom turn keeps its sections: the block has nowhere to go.
+	assert.equal(guardRun([hoistHead(), { role: "assistant", content: [{ type: "text", text: "a" }], timestamp: 1 }]), undefined, "no turn, no layout");
+
+	// The head owns tool state: a later delta folds in, and its message loses the tool fields.
+	const tools = [
+		{ name: "a", description: "", parameters: { type: "object" } },
+		{ name: "b", description: "", parameters: { type: "object" } },
+	];
+	const withTools = head("", { [PREAMBLE]: STOCK_PREAMBLE, cwd: "<cwd>\nC\n</cwd>", tools: "<tools>a</tools>" });
+	withTools.toolsAdded = [tools[0]];
+	const mixed = { role: "system", content: "", sections: { cwd: "<cwd>\nD\n</cwd>" }, toolsRemoved: [{ name: "a" }, { name: "b" }], timestamp: 2 };
+	const pure = { role: "system", content: "", toolsAdded: [tools[1]], timestamp: 3 };
+	const tooled = guardRun([withTools, hoistTurn(), mixed, pure])?.messages;
+	assert.deepEqual(tooled.map((message) => message.role), ["system", "user", "system", "system"], "no message is added or dropped");
+	assert.deepEqual(tooled[2].toolsRemoved, [{ name: "a" }, { name: "b" }], "tool state stays where the transcript declares it");
+	assert.deepEqual(tooled[3].toolsAdded, [tools[1]], "including a pure delta");
+	assert.deepEqual(tooled[0].toolsAdded, [tools[0]], "and the head keeps the declaration the transcript gave it");
+	assert.deepEqual(tooled[2].sections, undefined, "a section the block carries stays out of every section map");
+	assert.equal(tooled[2].content, 'Updated system prompt section "cwd":\n\n<cwd>\nD\n</cwd>', "and its update arrives as text beside the block");
+
+	// A section the block carries never re-enters a section map: its removal becomes notice content.
+	const removed = { role: "system", content: "", sections: { cwd: null }, timestamp: 4 };
+	const removal = guardRun([hoistHead(), hoistTurn(), removed])?.messages;
+	const notice = removal.find((message) => message.role === "system" && message !== removal[0]);
+	assert.equal(notice.sections, undefined, "the removal is not a section entry");
+	assert.equal(notice.content, 'Removed system prompt section "cwd".', "it is content, so a folded head cannot revive the section");
+	assert.equal(removal[0].sections.cwd, undefined, "and the head never gained it");
+}
+console.log("ok hoist lays the sections out");
+
+// The layout leaves every other slot where it was.
+{
+	// persona text stays in the head, ahead of the kept section, and the block still leads the turn.
+	const personaFile = join(tempDir, "hoist-persona.md");
+	writeFileSync(personaFile, "PERSONA");
+	writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, persona: personaFile, hoist: true }]);
+	await run(LEVIATHAN);
+	const personal = guardRun([hoistHead(), hoistTurn()])?.messages;
+	assert.equal(personal[0].content, "PERSONA", "the persona keeps the head's text");
+	// The persona write withholds pi's own identity sentence, so the head has no kept section left.
+	assert.equal(personal[0].sections, undefined, "the head keeps nothing the block already carries");
+	assert.equal(personal[1].content[0].text, `<${BLOCK_TAG}>`, "the block still leads the turn");
+	assert.ok(personal[1].content.some((part) => part.text === "<cwd>\nC\n</cwd>"), "with the sections the head gave up");
+
+	// beat numbers turns by position: the layout adds no message, so its markers do not move.
+	writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, beat: true }]);
+	await run(LEVIATHAN);
+	const beaten = [hoistHead(), hoistTurn(), { role: "assistant", content: [{ type: "text", text: "reply" }], timestamp: 2 }];
+	const withoutHoist = guardRun(beaten)?.messages ?? beaten;
+	writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, beat: true, hoist: true }]);
+	await run(LEVIATHAN);
+	const withHoist = guardRun(beaten)?.messages ?? beaten;
+	assert.equal(JSON.stringify(withHoist[2]), JSON.stringify(withoutHoist[2]), "the stamped reply is byte-identical either way");
+
+	// turns: the fabricated block is matched by exact bytes next request, so the layout never writes into it.
+	const turnsFile = join(tempDir, "hoist-turns.yml");
+	writeFileSync(turnsFile, "- user: q\n- assistant: a\n");
+	writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, turns: turnsFile }]);
+	await run(LEVIATHAN);
+	const fabricated = guardRun([hoistHead(), hoistTurn()])?.messages;
+	const fabricatedBlock = fabricated.slice(1, fabricated.length - 1);
+	writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, turns: turnsFile, hoist: true }]);
+	await run(LEVIATHAN);
+	const laid = guardRun([hoistHead(), hoistTurn()])?.messages;
+	assert.equal(laid.length, fabricated.length, "the layout adds no message");
+	assert.equal(JSON.stringify(laid.slice(1, 1 + fabricatedBlock.length)), JSON.stringify(fabricatedBlock), "the fabricated block is byte-identical");
+	const realTurn = laid[laid.length - 1];
+	assert.equal(realTurn.content[0].text, `<${BLOCK_TAG}>`, "the block leads the first real turn");
+
+	// scrub sees the final layout: the head keeps only the preamble and the block still leads the turn.
+	writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, scrub: true, hoist: true }]);
+	await run(LEVIATHAN);
+	const scrubbed = guardRun([hoistHead(), hoistTurn()])?.messages;
+	assert.deepEqual(Object.keys(scrubbed[0].sections), [PREAMBLE], "the head keeps only the preamble section");
+	assert.equal(hoistText(scrubbed.slice(1)).startsWith(`<${BLOCK_TAG}>`), true, "the block still leads the turn after the rewrite");
+}
+console.log("ok hoist leaves the other slots alone");
+
+// The layout must survive the shapes the matrix cannot build: a fabricated block already in the
+// transcript, a block carrying sections a scrub file is meant to rewrite, and a second pass.
+{
+	const turnsFile = join(tempDir, "hoist-steady.yml");
+	writeFileSync(turnsFile, "- user: FAB q1\n- assistant: FAB a\n- user: FAB q2\n");
+	writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, turns: turnsFile, hoist: true }]);
+	await run(LEVIATHAN);
+	// Request one splices the fabricated block; request two carries it in the transcript, which is the
+	// shape the held-block fast path serves.
+	const first = guardRun([hoistHead(), hoistTurn("REAL1")])?.messages;
+	assert.ok(first, "the first request lays the sections out");
+	const realTurnIn = (list) => list.find((message) => JSON.stringify(message.content ?? "").includes("REAL"));
+	const realOne = realTurnIn(first);
+	assert.equal(realOne.content[0].text, `<${BLOCK_TAG}>`, "the block leads the first real turn");
+	const fabricated = first.slice(1).filter((message) => !JSON.stringify(message.content ?? "").includes("REAL"));
+	const steadyInput = [hoistHead(), ...fabricated, hoistTurn("REAL2")];
+	const second = guardRun(steadyInput);
+	assert.ok(second?.messages, `the steady-state request still lays the sections out: first=[${first.map((m) => m.role)}] fabricated=${fabricated.length} input=[${steadyInput.map((m) => m.role)}] got=${JSON.stringify(second)}`);
+	assert.deepEqual(second.messages[0].sections, { [PREAMBLE]: STOCK_PREAMBLE }, "the head keeps only the preamble");
+	const realTwo = realTurnIn(second.messages);
+	assert.deepEqual(realTwo.content.slice(0, -1), realOne.content.slice(0, -1), "the block is byte-identical to the request before it");
+	assert.equal(JSON.stringify(second.messages.slice(1, 1 + fabricated.length)), JSON.stringify(fabricated), "and the fabricated block is untouched");
+
+	// A leading system message ahead of the fabrication moves the splice; the layout follows it.
+	const patch = { role: "system", content: "", sections: { skills: "<skills>\nZ\n</skills>" }, timestamp: 2 };
+	const shifted = guardRun([hoistHead(), patch, hoistTurn("REAL3")])?.messages;
+	assert.equal(shifted[shifted.length - 1].content[0].text, `<${BLOCK_TAG}>`, "the block still leads the real turn");
+	assert.deepEqual(shifted[1].sections, undefined, "the later system message keeps its place");
+}
+console.log("ok hoist holds its shape on a steady-state request");
+
+// A block keeps the provenance the section had in the head: a system-scoped file still rewrites it.
+{
+	const sFile = join(tempDir, "hoist-scrub.yml");
+	writeFileSync(
+		sFile,
+		JSON.stringify({ scope: "system", rules: [{ match: "CWDWORD", action: "replace", text: "cwd-rewritten" }] }),
+	);
+	writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, scrub: sFile }]);
+	await run(LEVIATHAN);
+	const plain = head("", { [PREAMBLE]: STOCK_PREAMBLE, cwd: "<cwd>\nCWDWORD\n</cwd>" });
+	const rewrittenInHead = guardRun([plain, hoistTurn()])?.messages ?? [plain];
+	assert.match(JSON.stringify(rewrittenInHead[0]), /cwd-rewritten/, "the system-scoped file rewrites the section in the head");
+
+	writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, scrub: sFile, hoist: true }]);
+	await run(LEVIATHAN);
+	const hoisted = guardRun([plain, hoistTurn()])?.messages;
+	const block = hoisted[1].content.slice(0, -1).map((part) => part.text).join("\n");
+	assert.match(block, /cwd-rewritten/, "and the hoisted block carries the same bytes");
+	assert.equal(block.includes("CWDWORD</cwd>") || block.includes("CWDWORD\n"), false, "the raw section never reaches the request");
+
+	// A custom host is a message scrubMessages never rewrites, so the block carries it there too.
+	const custom = { role: "custom", customType: "team", content: "steer", display: false, timestamp: 2 };
+	const hosted = guardRun([plain, custom, hoistTurn()])?.messages;
+	assert.match(hosted[1].content.slice(0, -1).map((part) => part.text).join("\n"), /cwd-rewritten/, "a custom host keeps the rewritten bytes");
+}
+console.log("ok hoist keeps the scrub provenance");
 
 console.log("ok all");

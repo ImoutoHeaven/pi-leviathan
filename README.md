@@ -1,6 +1,6 @@
 # pi-leviathan
 
-`pi-leviathan` configures nine independent per-model slots in Pi:
+`pi-leviathan` configures ten independent per-model slots in Pi:
 
 - `persona` prepends text to the system prompt
 - `gate` declares the `ask_authorize_gate` tool
@@ -11,6 +11,7 @@
 - `beat` stamps visible assistant replies with their position
 - `scrub` rewrites the outbound prompt so a gateway reads different bytes
 - `cotprompt` states the cot format in the system prompt
+- `hoist` moves the wrapped prompt sections out of the leading system message and into the first turn
 
 Each slot switches on or off independently. A model can run `forge` alone, or pair `persona` and `gate`
 while leaving `turns` off. Every switch defaults to `false`, so installing the extension without a
@@ -49,7 +50,8 @@ Start from `leviathan.example.json`:
 		"transcribe": false,
 		"beat": false,
 		"scrub": false,
-		"cotprompt": false
+		"cotprompt": false,
+		"hoist": false
 	},
 	"inherit": "keyed",
 	"rules": [
@@ -63,7 +65,8 @@ Start from `leviathan.example.json`:
 			"transcribe": true,
 			"beat": true,
 			"scrub": true,
-			"cotprompt": true
+			"cotprompt": true,
+			"hoist": true
 		},
 		{
 			"provider": "deepseek",
@@ -106,6 +109,7 @@ the built-in record.
 | `beat` | `false` or `true` | Appends `[turn <position>]` to the last text block of assistant replies that carry visible text |
 | `scrub` | `false`, `true`, or a path | Rewrites the matched strings in the outbound prompt. `true` selects the shipped `scrub.yml`, whose scope is the system prompt and user messages |
 | `cotprompt` | `false` or `true` | Writes a plain-text format instruction for the cot form `cot` resolves to. It follows the persona when one is delivered and otherwise follows Pi's own preamble sentence, ahead of every wrapped section. Adds no section, tag or marker |
+| `hoist` | `false` or `true` | Moves the wrapped prompt sections out of the leading system message into the first turn, leaving the head with the kept section and its own text |
 
 Each slot resolves independently down four layers and records which layer answered:
 
@@ -113,8 +117,35 @@ Each slot resolves independently down four layers and records which layer answer
 session  ->  the first matching rule  ->  the file's default  ->  the built-in record
 ```
 
-A rule that sets only `gate` leaves the other eight slots to `default` and the built-in record, and
+A rule that sets only `gate` leaves the other nine slots to `default` and the built-in record, and
 changing `default.forge` leaves every other slot untouched.
+
+### hoist
+
+Pi renders a structured system message as its `content` followed by every section it declares, so the
+whole prompt sits at the head of the request. With `hoist` on, the request is laid out differently: the
+head keeps `content` — where the persona and an enforced prompt segment live — the `preamble`
+section, and every other section moves to the front of the first `user` or `custom` turn as one
+text block per section between two `<system_context>` tag blocks.
+
+The block never becomes a message of its own, and the layout adds or drops nothing: every message
+keeps the index it had, so `beat`'s position markers are the same with the slot on or off,
+`turns`' fabricated block stays byte-identical to what it sends — including on the requests where that
+block already sits in the transcript — and the request never carries two adjacent user entries. Where
+no `user` or `custom` turn exists the projection is inert and the sections stay in the head; the head
+then changes when such a turn first appears.
+
+The layout is request-time only: nothing is written to the session, the head and the block both render
+from the leading system message, and every request is rebuilt from the transcript. Tool declarations
+stay exactly where the transcript puts them — the head is not given a resolved set — so nothing about
+the tool loadout changes. A later system message keeps its position, and a section the block carries
+never re-enters a section map: an update or a removal arrives as text beside the block instead of
+rewriting a turn that was already sent. The rewrite runs last in the request pipeline, so `scrub` sees
+the final layout, and the block keeps the provenance the section had: a `system`-scoped scratch file,
+and a `custom` host a `system+user` file would not reach, still rewrite the text the block carries.
+Each section keeps its own text block, so a rule matches exactly the strings it matched in the head and
+never across a section boundary. A request whose system prompt another extension replaced is
+untouched.
 
 ### forge
 
@@ -457,7 +488,7 @@ model in the process tree.
 | `/leviathan scrub on\|off\|<path>\|default` | Rewrite with `scrub.yml`, a custom rule file, or nothing |
 | `/leviathan cotprompt on\|off\|default` | State the cot format in the system prompt, or leave it out |
 | `/leviathan inherit keyed\|tree\|none` | Set child-process inheritance scope |
-| `/leviathan remember` | Prepend this model's complete nine-slot record to `leviathan.json` and apply it |
+| `/leviathan remember` | Prepend this model's complete ten-slot record to `leviathan.json` and apply it |
 | `/leviathan reset` | Clear session overrides and resolve from `leviathan.json` again |
 
 A path typed here may be wrapped in one pair of quotes, so `/leviathan persona "a b.md"` and
@@ -466,7 +497,7 @@ resolved: a relative one from the launch directory, an absolute one as written, 
 A quote that does not close, or that closes before the value ends, is a refused command and the slot
 keeps what it had. A path written in `leviathan.json` is literal, so a quote there is part of the name.
 
-`remember` writes all nine slots, including `false` values, as one rule at the front of `rules`
+`remember` writes all ten slots, including `false` values, as one rule at the front of `rules`
 ahead of any wildcards that would shadow it. Session `on` values for `persona`, `turns` and `scrub`
 are written as `true`, and relative file paths stay relative so the rule remains portable across
 machines. Running `remember` clears memorized session slot overrides and leaves the file byte
@@ -608,6 +639,7 @@ with one `NEXT ACTION` line.
 - `config.js`: `leviathan.json` parser, validation, rule matcher, and layer resolver.
 - `channel.js`: `PI_LEVIATHAN` cross-process payload encoding and PID checks.
 - `cot.js`: `cot` formatting, `cotPair` construction, `transcribe` writer, and `beat` markers.
+- `hoist.js`: the `hoist` layout — section extraction and the leading block.
 - `forge.js`: cross-model chain-of-thought refilling and prefix-stability check.
 - `turns.js`: YAML turn-file parser, byte-keyed file cache, and message builder.
 - `scrub.js`: rule-file parser, the seven actions, and the outbound rewrite with its inverse.

@@ -1,5 +1,5 @@
 /**
- * Nine slots, nine jobs, no bundle.
+ * Ten slots, ten jobs, no bundle.
  *
  * A model is whatever its record resolves to: `persona` puts text at the head of the system prompt
  * and withholds pi's stock identity sentence, `gate` declares `ask_authorize_gate`, `turns` splices a
@@ -48,6 +48,7 @@ import { applies, decode, ENV_NAME, isModelKey, modelKey, modelLabel, publish } 
 import { forgeHistory } from "./forge.js";
 import { guidanceAligned, loadScrub, personaAligned, personaWitness, scrubMessages, scrubText } from "./scrub.js";
 import { cachedFile, loadTurns, toMessages } from "./turns.js";
+import { hoistSections } from "./hoist.js";
 import { registerCommands } from "./commands.ts";
 
 const PACKAGE_DIR = dirname(fileURLToPath(import.meta.url));
@@ -78,6 +79,7 @@ const GLYPHS = Object.freeze({
 	beat: "\u{1F551}",
 	scrub: "\u{1FA92}",
 	cotprompt: "\u{1F4D0}",
+	hoist: "\u{1F9F1}",
 });
 
 /**
@@ -132,6 +134,7 @@ type Decision = {
 	transcribe: TranscribeMode;
 	beat: boolean;
 	cotprompt: boolean;
+	hoist: boolean;
 	scrubSpec: string | false;
 	scrub: ReturnType<typeof loadScrub>["spec"] | null;
 	cot: string;
@@ -156,6 +159,7 @@ type Settings = {
 	transcribe?: TranscribeMode;
 	beat?: boolean;
 	cotprompt?: boolean;
+	hoist?: boolean;
 	turns?: string | false;
 	forge?: boolean;
 	scrub?: string | false;
@@ -293,6 +297,7 @@ function buildDecision(s: State, ctx: any): Decision {
 		transcribe: record.transcribe === "strict" ? "strict" : record.transcribe === true,
 		beat: record.beat === true,
 		cotprompt: record.cotprompt === true,
+		hoist: record.hoist === true,
 		scrubSpec: scrubSpec ?? false,
 		scrub,
 		cot: record.cot,
@@ -621,22 +626,22 @@ function injectTurns(
 	forced: boolean,
 ) {
 	const specs = current.turns;
-	if (!specs) return { injected: false };
+	if (!specs) return { injected: false, spliced: 0 };
 	const file = basename(current.turnsPath ?? "");
 	if (forced) {
 		report(s, ctx, `${file} is not injected (another extension replaced the system prompt)`, "warning");
-		return { injected: false };
+		return { injected: false, spliced: 0 };
 	}
 	const missing = missingTurnTool(s, current, activeTools);
 	if (missing !== null) {
 		report(s, ctx, `${file} is not injected (${missing} is not active in this session)`, "warning");
-		return { injected: false };
+		return { injected: false, spliced: 0 };
 	}
 	const base = next ?? messages;
 	const insertAt = base.findIndex((message) => message?.role !== "system");
 	if (insertAt < 0) {
 		report(s, ctx, `${file} is not injected (the transcript carries no non-system message)`, "warning");
-		return { injected: false };
+		return { injected: false, spliced: 0 };
 	}
 	const block = toMessages(specs, {
 		provider: ctx?.model?.provider,
@@ -645,8 +650,9 @@ function injectTurns(
 		cot: effectiveCot,
 	});
 	const out = base === messages ? messages.slice() : base;
-	out.splice(out.findIndex((message) => message?.role !== "system"), 0, ...block);
-	return { messages: out, injected: true };
+	const at = out.findIndex((message) => message?.role !== "system");
+	out.splice(at, 0, ...block);
+	return { messages: out, injected: true, spliced: block.length, at };
 }
 
 function slotValue(current: Decision, slot: string) {
@@ -1166,6 +1172,10 @@ export default function leviathan(pi: ExtensionAPI) {
 		// pass neither re-stamps `turn0` nor shifts `[turn N]` indices on real messages after it.
 		let work = messages;
 		let heldBlock: any[] | null = null;
+		// Where the fabricated turns this request carries start, and how many there are: the layout
+		// leads the first real turn rather than reaching into a block `turns` recognises by bytes.
+		let fabricatedAt = 0;
+		let fabricatedSkip = 0;
 		// Whether the transcript already holds the block in the exact form this request would send.
 		let heldShape = true;
 		if (current.turns) {
@@ -1209,6 +1219,8 @@ export default function leviathan(pi: ExtensionAPI) {
 						"warning",
 					);
 					heldBlock = live;
+					fabricatedAt = firstNonSystem;
+					fabricatedSkip = live.length;
 					work = [...messages.slice(0, firstNonSystem), ...messages.slice(firstNonSystem + match.length)];
 				}
 			}
@@ -1354,20 +1366,34 @@ export default function leviathan(pi: ExtensionAPI) {
 			candidate === undefined ||
 			(candidate.length === messages.length && candidate.every((m, i) => m === messages[i] || sameMessage(m, messages[i])));
 
+		// The layout is the last thing every return path passes through: the head keeps the kept section,
+		// the tool set stays where the transcript declared it, and the block leads the first real turn.
+		// A request another extension replaced keeps its head, because the replacement is the whole prompt.
+		const scrubSpec = current.scrub;
+		const hoistRewrite = scrubSpec
+			? (text: string, hostRole: string) =>
+					// The block keeps the provenance the section had in the head: a `system`-scoped file never
+					// reaches a user message, and a `custom` host is not a message `scrubMessages` rewrites.
+					hostRole === "custom" || scrubSpec.scope === "system" ? scrubText(text, scrubSpec) : text
+			: undefined;
+		const layout = (list: any[]) => (current.hoist && !forced ? hoistSections(list, { at: fabricatedAt, skip: fabricatedSkip, rewrite: hoistRewrite }) ?? list : list);
+
 		let injected = false;
 		// A withheld block is already out of `work` and stays out.
 		if (!withheld) {
 			if (heldBlock) {
 				if (next === undefined && heldShape) {
 					// The transcript already holds the block, so this request delivers it: the scrub finishing
-					// path is told what is there, not what had to be written.
-					if (current.scrub) return finishScrub(s, ctx, current, messages, messages, delivered, prompted, true);
-					if (current.persona !== false || current.cotprompt || current.turnsSpec !== false) {
+					// path is told what is there, not what had to be written. The layout still applies: a
+					// steady-state request carries the fabricated block in the transcript itself.
+					const laid = layout(messages);
+					if (current.scrub) return finishScrub(s, ctx, current, laid, messages, delivered, prompted, true);
+					if (current.persona !== false || current.cotprompt || current.turnsSpec !== false || current.hoist) {
 						noteDelivery(s, ctx, current, delivered && !forced, prompted && !forced, true, false);
 					} else {
 						forgetDelivery(s);
 					}
-					return undefined;
+					return laid === messages ? undefined : { messages: laid };
 				}
 				// Another rendering is what this request sends, so the block is re-inserted even when nothing
 				// else changed: `marked` is the history without the rendering that was there.
@@ -1376,10 +1402,14 @@ export default function leviathan(pi: ExtensionAPI) {
 				out.splice(reinsertAt < 0 ? out.length : reinsertAt, 0, ...heldBlock);
 				next = out;
 				injected = true;
+				fabricatedAt = reinsertAt;
+				fabricatedSkip = heldBlock.length;
 			} else {
 				const spliced = injectTurns(s, ctx, current, effectiveCot, activeTools, next ?? marked, next, forced);
 				if (spliced.messages) next = spliced.messages;
 				injected = spliced.injected;
+				fabricatedAt = spliced.at ?? 0;
+				fabricatedSkip = spliced.spliced;
 			}
 		}
 
@@ -1388,7 +1418,11 @@ export default function leviathan(pi: ExtensionAPI) {
 		// withheld block is gone from `marked` too, so a persona that cannot be delivered still leaves the
 		// request without it rather than falling back to the history that carried it.
 		const base = next ?? (withheld ? marked : messages);
-		return finishScrub(s, ctx, current, base, messages, delivered && !forced, prompted && !forced, injected, alignedWithInput);
+		// The layout is last: every slot that writes text has written it, the fabricated block is
+		// spliced, and what remains is where the sections sit. A request another extension replaced
+		// keeps its head, because the replacement is the whole prompt.
+		const hoistedLayout = layout(base);
+		return finishScrub(s, ctx, current, hoistedLayout, messages, delivered && !forced, prompted && !forced, injected, alignedWithInput);
 	});
 }
 
