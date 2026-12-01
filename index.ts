@@ -48,7 +48,7 @@ import { applies, decode, ENV_NAME, isModelKey, modelKey, modelLabel, publish } 
 import { forgeHistory } from "./forge.js";
 import { guidanceAligned, loadScrub, personaAligned, personaWitness, scrubMessages, scrubText } from "./scrub.js";
 import { cachedFile, loadTurns, toMessages } from "./turns.js";
-import { hoistSections } from "./hoist.js";
+import { canHoist, hoistSections } from "./hoist.js";
 import { registerCommands } from "./commands.ts";
 
 const PACKAGE_DIR = dirname(fileURLToPath(import.meta.url));
@@ -1275,15 +1275,20 @@ export default function leviathan(pi: ExtensionAPI) {
 			: current.forge && liveModel
 				? forgeHistory(spoken, liveModel, effectiveCot, current.cotNames)
 				: spoken;
-		// A request that delivers a persona, the cotprompt text or a fabricated block needs the leading system
-		// message at index 0 before `beat` numbers the history, or the markers count turns the later move shifts.
+		// A request that delivers a persona, the cotprompt text, a fabricated block or hoisted sections needs
+		// the leading system message at index 0 before `beat` numbers the history, or the markers count turns
+		// the later move shifts.
 		const block = current.cotprompt ? cotPromptText(effectiveCot) : "";
 		const promptCanLead = !forced && (Boolean(current.text) || block !== "");
 		const turnsCanLead = !forced && Boolean(current.turns) && missingTurnTool(s, current, activeTools) === null;
+		const hoistCanLead = !forced && current.hoist;
 		let laid = rewritten;
-		if (promptCanLead || turnsCanLead) {
+		if (promptCanLead || turnsCanLead || hoistCanLead) {
 			const head = leadingSystem(laid);
-			const usable = (promptCanLead && head >= 0 && headText(laid[head].content) !== undefined) || turnsCanLead;
+			const usable =
+				(promptCanLead && head >= 0 && headText(laid[head].content) !== undefined) ||
+				turnsCanLead ||
+				(hoistCanLead && canHoist(laid, head));
 			// A held block was cut out of `work`, so the copy keeps the layout this request decided on.
 			if (usable && (head > 0 || (heldBlock && leadingSystem(messages) > 0))) {
 				laid = laid.slice();

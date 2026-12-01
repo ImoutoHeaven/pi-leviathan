@@ -8509,4 +8509,41 @@ console.log("ok hoist keeps the scrub provenance");
 }
 console.log("ok hoist reaches the command surface");
 
+// hoist alone moves a late leading system message to index 0 when it can lay out the request, and
+// leaves the transcript untouched when there are no hoistable sections or no target turn.
+{
+	const bash = { role: "bashExecution", command: "ls", output: "x", exitCode: 0, cancelled: false, truncated: false, timestamp: 1, excludeFromContext: false };
+	const reply = { role: "assistant", content: [{ type: "text", text: "reply" }], timestamp: 3 };
+	writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, hoist: true, beat: true }]);
+	await commands.get("leviathan").handler("reset", { model: LEVIATHAN, ui: ui() });
+	await run(LEVIATHAN);
+
+	// bashExecution before the leading system message: hoist promotes system to index 0 before beat
+	// numbers the history, lays sections into the first user turn, and reaches a fixed point.
+	const fromBash = guardRun([bash, hoistHead(), hoistTurn("first"), reply])?.messages;
+	assert.ok(fromBash, "hoist alone promotes a late system message after bashExecution");
+	assert.deepEqual(fromBash.map((m) => m.role), ["system", "bashExecution", "user", "assistant"], "system leads and the remaining order holds");
+	assert.deepEqual(fromBash[0].sections, { [PREAMBLE]: STOCK_PREAMBLE }, "the head keeps only the preamble");
+	assert.equal(fromBash[2].content[0].text, `<${BLOCK_TAG}>`, "the hoisted block leads the user turn");
+	assert.equal(fromBash[3].content[0].text, "reply\n[turn 3]", "beat numbers the reply at its final position");
+	assert.equal(guardRun(fromBash), undefined, "the promoted layout is a fixed point");
+
+	// A user turn preceding the leading system message becomes the target once system moves to index 0.
+	const fromUser = guardRun([hoistTurn("early"), hoistHead(), reply])?.messages;
+	assert.ok(fromUser, "hoist alone promotes a late system message after an early user turn");
+	assert.deepEqual(fromUser.map((m) => m.role), ["system", "user", "assistant"]);
+	assert.equal(fromUser[1].content[0].text, `<${BLOCK_TAG}>`, "the early user turn carries the block");
+	assert.equal(fromUser[2].content[0].text, "reply\n[turn 2]", "beat numbers the reply at its final position");
+	assert.equal(guardRun(fromUser), undefined, "and settles on the first pass");
+
+	// Negative cases: no hoistable sections or no user/custom turn must not move the late system message.
+	writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, hoist: true }]);
+	await run(LEVIATHAN);
+	assert.equal(guardRun([bash, head("", { [PREAMBLE]: STOCK_PREAMBLE }), hoistTurn("one")]), undefined, "no hoistable sections leaves a late system message in place");
+	assert.equal(guardRun([bash, hoistHead(), reply]), undefined, "no user or custom turn leaves a late system message in place");
+	await before({ systemPromptOptions: { sections: {}, forceSystemPrompt: "FORCED" } }, { model: LEVIATHAN, ui: ui() });
+	assert.equal(guardRun([bash, hoistHead(), hoistTurn("one")]), undefined, "a forced prompt leaves a late system message in place");
+}
+console.log("ok hoist promotes a late leading system message");
+
 console.log("ok all");

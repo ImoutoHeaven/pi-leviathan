@@ -58,6 +58,22 @@ function rewritePatch(message, hoistedNames) {
 }
 
 /**
+ * Whether `messages` has a hoistable section in `messages[headIndex]` and a turn that can carry the
+ * block once that system message sits at index 0.
+ */
+export function canHoist(messages, headIndex = 0, spec = {}) {
+	if (!Array.isArray(messages) || headIndex < 0 || headIndex >= messages.length) return false;
+	const head = messages[headIndex];
+	if (head?.role !== "system") return false;
+	const keep = new Set(spec.keep ?? [KEPT_SECTION]);
+	const hasHoistable = Object.entries(head.sections ?? {}).some(
+		([name, value]) => typeof value === "string" && value.length > 0 && !keep.has(name),
+	);
+	if (!hasHoistable) return false;
+	return messages.some((message) => MERGE_ROLES.has(message?.role));
+}
+
+/**
  * The projected transcript, or undefined when there is nothing to hoist, no turn can carry the block,
  * or the transcript already carries the projection.
  *
