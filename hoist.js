@@ -74,14 +74,46 @@ export function canHoist(messages, headIndex = 0, spec = {}) {
 }
 
 /**
+ * Split a leading hoisted `<system_context>...</system_context>` block from a message's content
+ * array, returning `{ prefix, rest }` or `null` when the message does not open with one.
+ *
+ * Only the exact block shape `hoistSections` writes qualifies: an isolated opening tag text block,
+ * one or more non-empty text blocks, and an isolated closing tag text block. When `spec.rewrite` is
+ * given, both the raw tag and its rewritten spelling are accepted so a custom `scrub` rule matching
+ * the tag text does not hide an already-hoisted block on a second pass.
+ */
+export function splitHoistPrefix(message, spec = {}) {
+	if (!Array.isArray(message?.content) || message.content.length < 3) return null;
+	const rawOpen = `<${BLOCK_TAG}>`;
+	const rawClose = `</${BLOCK_TAG}>`;
+	const openForms = spec.rewrite ? new Set([rawOpen, spec.rewrite(rawOpen)]) : new Set([rawOpen]);
+	const closeForms = spec.rewrite ? new Set([rawClose, spec.rewrite(rawClose)]) : new Set([rawClose]);
+	const open = message.content[0];
+	if (open?.type !== "text" || !openForms.has(open.text)) return null;
+	const closeIndex = message.content.findIndex(
+		(part, index) => index > 0 && part?.type === "text" && closeForms.has(part.text),
+	);
+	if (closeIndex < 2) return null;
+	for (let i = 1; i < closeIndex; i++) {
+		const part = message.content[i];
+		if (part?.type !== "text" || typeof part.text !== "string" || part.text.length === 0) return null;
+	}
+	return {
+		prefix: message.content.slice(0, closeIndex + 1),
+		rest: message.content.slice(closeIndex + 1),
+	};
+}
+
+/**
  * The projected transcript, or undefined when there is nothing to hoist, no turn can carry the block,
  * or the transcript already carries the projection.
  *
  * `at` is where a spliced block starts (the `turns` slot's fabricated conversation) and `skip` is how
- * many messages it holds; the layout never reaches into it, because that block is matched by exact
- * bytes on the next request. The block leads the first `user` or `custom` turn after them, as that
- * turn's first content block, and never becomes a message of its own: the target's index is fixed by
- * the transcript, so a turn appended later never moves text that was already sent.
+ * many messages to skip past it: `0` in `"before"` mode (leading the first fabricated `user` turn) or
+ * the spliced block's length in `"after"` mode (leading the first real `user` or `custom` turn after
+ * it). The block always leads its target turn as its first content blocks and never becomes a message
+ * of its own: the target's index is fixed by the transcript, so a turn appended later never moves text
+ * that was already sent.
  */
 export function hoistSections(messages, spec = {}) {
 	if (!Array.isArray(messages) || messages.length === 0) return undefined;

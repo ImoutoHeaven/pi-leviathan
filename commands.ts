@@ -20,6 +20,7 @@ type Hooks = {
 const SLOT_VALUES: Record<string, readonly string[]> = Object.freeze({
 	cot: ["text:think", "toolcall:think", "default"],
 	transcribe: ["on", "off", "strict", "default"],
+	hoist: ["on", "off", "before", "after", "default"],
 });
 const SWITCH_VALUES = Object.freeze(["on", "off", "default"]);
 
@@ -40,6 +41,7 @@ const SLOT_USAGE: Record<string, string> = Object.freeze({
 	cot: "cot <form>:<name>|default",
 	transcribe: "transcribe on|off|strict|default",
 	scrub: "scrub on|off|<path>|default",
+	hoist: "hoist on|off|before|after|default",
 });
 const USAGE = [...SLOTS.map((slot) => SLOT_USAGE[slot] ?? `${slot} on|off|default`), "inherit keyed|tree|none", "remember", "reset"].join(" · ");
 

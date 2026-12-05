@@ -48,7 +48,7 @@ import { applies, decode, ENV_NAME, isModelKey, modelKey, modelLabel, publish } 
 import { forgeHistory } from "./forge.js";
 import { guidanceAligned, loadScrub, personaAligned, personaWitness, scrubMessages, scrubText } from "./scrub.js";
 import { cachedFile, loadTurns, toMessages } from "./turns.js";
-import { canHoist, hoistSections } from "./hoist.js";
+import { canHoist, hoistSections, splitHoistPrefix } from "./hoist.js";
 import { registerCommands } from "./commands.ts";
 
 const PACKAGE_DIR = dirname(fileURLToPath(import.meta.url));
@@ -123,6 +123,7 @@ type TurnSpec =
 	| { role: "toolResult"; name: string; text: string };
 
 type TranscribeMode = false | true | "strict";
+type HoistMode = false | true | "before" | "after";
 type CotForm = { form: "text" | "toolcall"; name: string };
 
 type Decision = {
@@ -134,7 +135,7 @@ type Decision = {
 	transcribe: TranscribeMode;
 	beat: boolean;
 	cotprompt: boolean;
-	hoist: boolean;
+	hoist: HoistMode;
 	scrubSpec: string | false;
 	scrub: ReturnType<typeof loadScrub>["spec"] | null;
 	cot: string;
@@ -159,7 +160,7 @@ type Settings = {
 	transcribe?: TranscribeMode;
 	beat?: boolean;
 	cotprompt?: boolean;
-	hoist?: boolean;
+	hoist?: HoistMode;
 	turns?: string | false;
 	forge?: boolean;
 	scrub?: string | false;
@@ -297,7 +298,7 @@ function buildDecision(s: State, ctx: any): Decision {
 		transcribe: record.transcribe === "strict" ? "strict" : record.transcribe === true,
 		beat: record.beat === true,
 		cotprompt: record.cotprompt === true,
-		hoist: record.hoist === true,
+		hoist: record.hoist === "before" || record.hoist === "after" ? record.hoist : record.hoist === true,
 		scrubSpec: scrubSpec ?? false,
 		scrub,
 		cot: record.cot,
@@ -481,21 +482,36 @@ function sameMessage(a: any, b: any) {
 }
 
 /**
- * Whether the transcript holds this rendering of the owned block, at `at`, in one of the two shapes a
- * request can carry it in: the raw rendering, or that rendering under this request's rewrite.
+ * Match the owned fabricated block at `at` against `messages`, returning `{ prefix }` where `prefix`
+ * is any leading `<system_context>...</system_context>` hoist block carried on `messages[at]`, or
+ * `null` when the transcript does not hold this rendering.
  *
- * Both are compared exactly. An inverse would have to be applied to the transcript and to the
- * rendering, and with authored partial markers the inverse is not a normalization, so a second
- * application reports a duplicate where there is none. Reusing the forward pass also keeps the field
- * ownership the writer already has: arguments, ids, tool names and signatures are compared exact.
+ * Both the raw rendering and its forward scrub projection are compared byte for byte. When `hoist`
+ * placed `<system_context>` ahead of `turns` (on `turns[0]`), `messages[at]` carries that block ahead
+ * of `candidate[0]`'s own content; stripping only that exact block shape and verifying the entire
+ * `candidate` sequence verbatim recognizes the held block without inserting in-band markers.
  */
-function heldExactly(messages: any[], at: number, candidate: any[], spec: any) {
-	if (candidate.length === 0 || at + candidate.length > messages.length) return false;
+function matchHeld(messages: any[], at: number, candidate: any[], spec: any) {
+	if (candidate.length === 0 || at + candidate.length > messages.length) return null;
 	const projected = spec ? scrubMessages(candidate, spec) ?? candidate : candidate;
-	for (const form of projected === candidate ? [candidate] : [candidate, projected]) {
-		if (form.every((item: any, k: number) => sameMessage(messages[at + k], item))) return true;
+	const forms = projected === candidate ? [candidate] : [candidate, projected];
+	for (const form of forms) {
+		if (form.every((item: any, k: number) => sameMessage(messages[at + k], item))) {
+			return { prefix: null as any[] | null };
+		}
 	}
-	return false;
+	const split = splitHoistPrefix(messages[at], spec ? { rewrite: (text: string) => scrubText(text, spec) } : undefined);
+	if (!split) return null;
+	const strippedFirst = { ...messages[at], content: split.rest };
+	for (const form of forms) {
+		if (
+			sameMessage(strippedFirst, form[0]) &&
+			form.slice(1).every((item: any, k: number) => sameMessage(messages[at + 1 + k], item))
+		) {
+			return { prefix: split.prefix };
+		}
+	}
+	return null;
 }
 
 /**
@@ -1172,8 +1188,10 @@ export default function leviathan(pi: ExtensionAPI) {
 		// pass neither re-stamps `turn0` nor shifts `[turn N]` indices on real messages after it.
 		let work = messages;
 		let heldBlock: any[] | null = null;
-		// Where the fabricated turns this request carries start, and how many there are: the layout
-		// leads the first real turn rather than reaching into a block `turns` recognises by bytes.
+		let heldHoistPrefix: any[] | null = null;
+		// Where the fabricated turns this request carries start, and how many there are: `"after"` skips
+		// them so `<system_context>` leads the first real turn, while `"before"` (default) skips 0 so it
+		// leads `turns[0]`.
 		let fabricatedAt = 0;
 		let fabricatedSkip = 0;
 		// Whether the transcript already holds the block in the exact form this request would send.
@@ -1199,16 +1217,27 @@ export default function leviathan(pi: ExtensionAPI) {
 					if (alternate.length !== live.length || !alternate.every((item, k) => sameMessage(item, live[k]))) forms.push(alternate);
 				}
 				// The transcript holds the block as it was last sent: the current rendering, or the same
-				// rendering with this request's rewrite applied. Both are compared exactly, so no inverse and no
-				// second application of one stands in for identity.
-				const match = forms.find((candidate) => heldExactly(messages, firstNonSystem, candidate, current.scrub));
+				// rendering with this request's rewrite applied (with or without a hoisted prefix on turn 0).
+				let match: any[] | null = null;
+				for (const candidate of forms) {
+					const found = matchHeld(messages, firstNonSystem, candidate, current.scrub);
+					if (found) {
+						match = candidate;
+						heldHoistPrefix = found.prefix;
+						break;
+					}
+				}
 				if (match) {
 					// The block is removed from `work` and re-inserted from this request's rendering: a transcript
 					// holding the other rendering keeps one copy. `kept` is true only when the transcript holds this
 					// rendering element for element, which is what decides whether anything has to be sent.
+					const firstCompare = heldHoistPrefix
+						? { ...messages[firstNonSystem], content: messages[firstNonSystem].content.slice(heldHoistPrefix.length) }
+						: messages[firstNonSystem];
 					const kept =
 						live.length === match.length &&
-						live.every((item: any, k: number) => sameMessage(messages[firstNonSystem + k], item));
+						sameMessage(firstCompare, live[0]) &&
+						live.slice(1).every((item: any, k: number) => sameMessage(messages[firstNonSystem + 1 + k], item));
 					heldShape = kept;
 					report(
 						s,
@@ -1281,7 +1310,7 @@ export default function leviathan(pi: ExtensionAPI) {
 		const block = current.cotprompt ? cotPromptText(effectiveCot) : "";
 		const promptCanLead = !forced && (Boolean(current.text) || block !== "");
 		const turnsCanLead = !forced && Boolean(current.turns) && missingTurnTool(s, current, activeTools) === null;
-		const hoistCanLead = !forced && current.hoist;
+		const hoistCanLead = !forced && current.hoist !== false;
 		let laid = rewritten;
 		if (promptCanLead || turnsCanLead || hoistCanLead) {
 			const head = leadingSystem(laid);
@@ -1372,7 +1401,8 @@ export default function leviathan(pi: ExtensionAPI) {
 			(candidate.length === messages.length && candidate.every((m, i) => m === messages[i] || sameMessage(m, messages[i])));
 
 		// The layout is the last thing every return path passes through: the head keeps the kept section,
-		// the tool set stays where the transcript declared it, and the block leads the first real turn.
+		// the tool set stays where the transcript declared it, and the block leads either `turns[0]`
+		// (`true`/`"before"`) or the first real turn (`"after"`, or when `turns` is off).
 		// A request another extension replaced keeps its head, because the replacement is the whole prompt.
 		const scrubSpec = current.scrub;
 		const hoistRewrite = scrubSpec
@@ -1381,7 +1411,10 @@ export default function leviathan(pi: ExtensionAPI) {
 					// reaches a user message, and a `custom` host is not a message `scrubMessages` rewrites.
 					hostRole === "custom" || scrubSpec.scope === "system" ? scrubText(text, scrubSpec) : text
 			: undefined;
-		const layout = (list: any[]) => (current.hoist && !forced ? hoistSections(list, { at: fabricatedAt, skip: fabricatedSkip, rewrite: hoistRewrite }) ?? list : list);
+		const layout = (list: any[]) =>
+			current.hoist !== false && !forced
+				? hoistSections(list, { at: fabricatedAt, skip: current.hoist === "after" ? fabricatedSkip : 0, rewrite: hoistRewrite }) ?? list
+				: list;
 
 		let injected = false;
 		// A withheld block is already out of `work` and stays out.
@@ -1393,7 +1426,7 @@ export default function leviathan(pi: ExtensionAPI) {
 					// steady-state request carries the fabricated block in the transcript itself.
 					const laid = layout(messages);
 					if (current.scrub) return finishScrub(s, ctx, current, laid, messages, delivered, prompted, true);
-					if (current.persona !== false || current.cotprompt || current.turnsSpec !== false || current.hoist) {
+					if (current.persona !== false || current.cotprompt || current.turnsSpec !== false || current.hoist !== false) {
 						noteDelivery(s, ctx, current, delivered && !forced, prompted && !forced, true, false);
 					} else {
 						forgetDelivery(s);
@@ -1401,13 +1434,19 @@ export default function leviathan(pi: ExtensionAPI) {
 					return laid === messages ? undefined : { messages: laid };
 				}
 				// Another rendering is what this request sends, so the block is re-inserted even when nothing
-				// else changed: `marked` is the history without the rendering that was there.
+				// else changed: `marked` is the history without the rendering that was there. When `hoist`
+				// already moved the head's sections onto `turns[0]`, preserve that prefix unless the head
+				// carries fresh hoistable sections that `layout` will project anew.
 				const out = (next ?? marked).slice();
 				const reinsertAt = out.findIndex((m) => m?.role !== "system");
-				out.splice(reinsertAt < 0 ? out.length : reinsertAt, 0, ...heldBlock);
+				const insertPos = reinsertAt < 0 ? out.length : reinsertAt;
+				out.splice(insertPos, 0, ...heldBlock);
+				if (heldHoistPrefix && (!current.hoist || forced || !canHoist(out, 0))) {
+					out[insertPos] = { ...heldBlock[0], content: [...heldHoistPrefix, ...heldBlock[0].content] };
+				}
 				next = out;
 				injected = true;
-				fabricatedAt = reinsertAt;
+				fabricatedAt = insertPos;
 				fabricatedSkip = heldBlock.length;
 			} else {
 				const spliced = injectTurns(s, ctx, current, effectiveCot, activeTools, next ?? marked, next, forced);

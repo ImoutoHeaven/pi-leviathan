@@ -110,7 +110,7 @@ the built-in record.
 | `beat` | `false` or `true` | Appends `[turn <position>]` to the last text block of assistant replies that carry visible text |
 | `scrub` | `false`, `true`, or a path | Rewrites the matched strings in the outbound prompt. `true` selects the shipped `scrub.yml`, whose scope is the system prompt and user messages |
 | `cotprompt` | `false` or `true` | Writes a plain-text format instruction for the cot form `cot` resolves to. It follows the persona when one is delivered and otherwise follows Pi's own preamble sentence, ahead of every wrapped section. Adds no section, tag or marker |
-| `hoist` | `false` or `true` | Moves the wrapped prompt sections out of the leading system message into the first turn, leaving the head with the kept section and its own text |
+| `hoist` | `false`, `true`, `"before"`, or `"after"` | Moves the wrapped prompt sections out of the leading system message into the first turn, leaving the head with the kept section and its own text. With `turns` also on, `true` / `"before"` places the block on the first fabricated user turn ahead of `turns`, while `"after"` places it on the first real user or custom turn after `turns` |
 
 Each slot resolves independently down four layers and records which layer answered:
 
@@ -131,10 +131,14 @@ text block per section between two `<system_context>` tag blocks.
 
 The block never becomes a message of its own, and the layout adds or drops nothing: every message
 keeps the index it had, so `beat`'s position markers are the same with the slot on or off,
-`turns`' fabricated block stays byte-identical to what it sends — including on the requests where that
-block already sits in the transcript — and the request never carries two adjacent user entries. Where
-no `user` or `custom` turn exists the projection is inert and the sections stay in the head; the head
-then changes when such a turn first appears.
+and the request never carries two adjacent user entries. When `turns` is also enabled, `hoist`
+controls the relative order without adding a separate slot: `true` and `"before"` attach the
+`<system_context>` block to the front of the first fabricated `user` turn (so hoisted sections sit
+ahead of `turns` and ahead of any `compactionSummary`), while `"after"` skips the fabricated block
+and attaches `<system_context>` to the first real `user` or `custom` turn after `turns`. When
+`turns` is off, both `"before"` and `"after"` target the first real `user` or `custom` turn. Where
+no eligible turn exists the projection is inert and the sections stay in the head; the head then
+changes when such a turn first appears.
 
 The layout is request-time only: nothing is written to the session, the head and the block both render
 from the leading system message, and every request is rebuilt from the transcript. Tool declarations
@@ -488,7 +492,7 @@ model in the process tree.
 | `/leviathan beat on\|off\|default` | Stamp visible assistant replies with `[turn <position>]` |
 | `/leviathan scrub on\|off\|<path>\|default` | Rewrite with `scrub.yml`, a custom rule file, or nothing |
 | `/leviathan cotprompt on\|off\|default` | State the cot format in the system prompt, or leave it out |
-| `/leviathan hoist on\|off\|default` | Lay the request out with the wrapped sections in the first turn, or leave the whole prompt at the head |
+| `/leviathan hoist on\|off\|before\|after\|default` | Lay the request out with the wrapped sections in the first turn (`on`/`before` leads `turns`, `after` follows `turns`), or leave the whole prompt at the head |
 | `/leviathan inherit keyed\|tree\|none` | Set child-process inheritance scope |
 | `/leviathan remember` | Prepend this model's complete ten-slot record to `leviathan.json` and apply it |
 | `/leviathan reset` | Clear session overrides and resolve from `leviathan.json` again |
@@ -657,7 +661,7 @@ node check.mjs
 `node check.mjs` tests slot resolution, `PI_LEVIATHAN` inheritance, prompt head projection and stock
 preamble withholding, `remember` writes, gate rulings, YAML turn parsing and splicing, `forge` and
 `transcribe` (`true` and `"strict"`) purity, footer rendering, README examples, and `prompt.md`
-invariants. It runs 11520 slot combinations for prefix stability and fixed-point idempotence, with the
+invariants. It runs 17280 slot combinations for prefix stability and fixed-point idempotence, with the
 `scrub` slot taking five values: off, the shipped file, and custom `replace`, `delimiter` and `prandom`
 files. Marker and replacement matrices check canonical output, exact inversion and marker placement.
 Generated-action cases check Latin/CJK graphemes, operation counts and composition, deterministic

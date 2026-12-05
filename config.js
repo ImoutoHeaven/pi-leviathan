@@ -38,6 +38,7 @@ export const DEFAULT_TURNS = "turn0.yml";
 export const DEFAULT_SCRUB = "scrub.yml";
 export const INHERITS = Object.freeze(["keyed", "tree", "none"]);
 export const TRANSCRIBE_MODES = Object.freeze([false, true, "strict"]);
+export const HOIST_MODES = Object.freeze([false, true, "before", "after"]);
 /**
  * How the cot reaches a request, in the two forms it has. The form and the name are one value, so a
  * slot cannot say "toolcall" without saying which tool: `text:<tag>` fences the reasoning in a tag
@@ -87,6 +88,7 @@ const COT_ERROR = `cot must be text:<tag> or toolcall:<name>, and not ${RESERVED
 const PATH_ERROR = (slot) => `${slot} must be false, true, or a non-empty path`;
 const BOOL_ERROR = (slot) => `${slot} must be false or true`;
 const TRANSCRIBE_ERROR = 'transcribe must be false, true, or "strict"';
+const HOIST_ERROR = 'hoist must be false, true, "before", or "after"';
 
 /**
  * The record a session uses when nothing is configured, and the tail of every resolution. Every switch
@@ -150,6 +152,11 @@ function transcribeSlot(value) {
 	return TRANSCRIBE_MODES.includes(value) ? { spec: value } : null;
 }
 
+/** The hoist slot: off, on (`true`, defaulting to `"before"`), `"before"` turns, or `"after"` turns. */
+function hoistSlot(value) {
+	return HOIST_MODES.includes(value) ? { spec: value } : null;
+}
+
 /**
  * One slot from a value, or null when the value is invalid. Every slot rejects what it cannot read,
  * so a typo is never quietly read as "off".
@@ -158,8 +165,9 @@ function slotSpec(slot, value) {
 	if (slot === "persona") return pathSlot(value, DEFAULT_PROMPT);
 	if (slot === "turns") return pathSlot(value, DEFAULT_TURNS);
 	if (slot === "scrub") return pathSlot(value, DEFAULT_SCRUB);
-	if (slot === "gate" || slot === "forge" || slot === "beat" || slot === "cotprompt" || slot === "hoist") return plainSlot(value);
+	if (slot === "gate" || slot === "forge" || slot === "beat" || slot === "cotprompt") return plainSlot(value);
 	if (slot === "transcribe") return transcribeSlot(value);
+	if (slot === "hoist") return hoistSlot(value);
 	const cot = cotSpec(value);
 	return cot ? { spec: cotLabel(cot) } : null;
 }
@@ -168,6 +176,7 @@ function slotSpec(slot, value) {
 function slotError(slot) {
 	if (slot === "persona" || slot === "turns" || slot === "scrub") return PATH_ERROR(slot);
 	if (slot === "transcribe") return TRANSCRIBE_ERROR;
+	if (slot === "hoist") return HOIST_ERROR;
 	if (slot === "cot") return COT_ERROR;
 	return BOOL_ERROR(slot);
 }
@@ -385,6 +394,10 @@ function settingValue(key, value) {
 	if (key === "transcribe" && typeof value === "string" && value.trim().toLowerCase() === "strict") {
 		return { value: "strict" };
 	}
+	if (key === "hoist" && typeof value === "string") {
+		const mode = value.trim().toLowerCase();
+		if (mode === "before" || mode === "after") return { value: mode };
+	}
 	const read = slotSpec(key, value);
 	if (!read) return { error: slotError(key) };
 	return { value: read.spec };
@@ -451,6 +464,7 @@ export function settingFromCommand(name, value) {
 		return { key, value: true };
 	}
 	if (key === "transcribe" && keyword === "strict") return { key, value: "strict" };
+	if (key === "hoist" && (keyword === "before" || keyword === "after")) return { key, value: keyword };
 	if (key === "persona" || key === "turns" || key === "scrub") {
 		const unquoted = commandPath(text);
 		if (unquoted.error) return { error: `${key}: ${unquoted.error}` };

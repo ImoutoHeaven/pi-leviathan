@@ -3188,7 +3188,7 @@ console.log("ok turns are byte-identical");
 	}
 	assert.deepEqual(
 		command.getArgumentCompletions("hoist ").map((item) => item.value),
-		["hoist on", "hoist off", "hoist default"],
+		["hoist on", "hoist off", "hoist before", "hoist after", "hoist default"],
 		"and the newest slot completes its own verbs",
 	);
 
@@ -5149,7 +5149,7 @@ console.log("ok gate");
 	assert.equal(turnsBlocks, 1, "README carries one valid turns yaml example");
 	assert.equal((readme.match(/^## The fabricated conversation$/gm) || []).length, 1, "section heading appears once");
 	assert.ok(readme.includes("Leviathan \u{1F3AD}"), "the footer's glyphs are documented");
-	assert.ok(readme.includes("/leviathan hoist on\\|off\\|default"), "the newest slot has a command row");
+	assert.ok(readme.includes("/leviathan hoist on\\|off\\|before\\|after\\|default"), "the newest slot has a command row");
 	assert.ok(readme.includes("\u{1F9F1} `hoist`"), "and a glyph in the footer list");
 }
 console.log("ok example config");
@@ -6771,7 +6771,7 @@ console.log("ok a failed turn is not promoted or merged");
 								for (const beat of [false, true]) {
 									for (const scrub of [false, true, swapFile, delimFile, randFile]) {
 									for (const cotprompt of [false, true]) {
-									for (const hoist of [false, true]) {
+									for (const hoist of [false, true, "after"]) {
 									for (const compacted of [false, true]) {
 										writeConfig([{ provider: model.provider, model: model.id, persona, gate: gateSlot, turns, forge, cot, transcribe, beat, scrub, cotprompt, hoist }]);
 										await before({ systemPromptOptions: { sections: {} } }, { model, ui: u });
@@ -6846,11 +6846,11 @@ console.log("ok a failed turn is not promoted or merged");
 			}
 		}
 		}
-		assert.equal(checked, 11520, "all 11520 slot combinations verified, the three framed files among them");
+		assert.equal(checked, 17280, "all 17280 slot combinations verified, the three framed files among them");
 		// One of every five combinations runs a framed file, and every one of those has to put its own
 		// framed payload on the user message. A combination where the rule cannot fire says nothing about
 		// the path the framed values are there to cover.
-		assert.equal(framedFired, 6912, `each framed file fires on the user message in every combination it runs in: ${JSON.stringify(framedMissed.slice(0, 5))}`);
+		assert.equal(framedFired, 10368, `each framed file fires on the user message in every combination it runs in: ${JSON.stringify(framedMissed.slice(0, 5))}`);
 	}
 	writeConfig([{ provider: "CLIProxy-Chat", model: "deepseek-*", persona: true, gate: true, forge: true }]);
 }
@@ -7572,7 +7572,7 @@ console.log("ok a failed turn is not promoted or merged");
 
 	writeConfig([{ provider: "CLIProxy-Chat", model: "deepseek-*", persona: true, gate: true, forge: true }]);
 }
-console.log("ok 11520-combination prefix stability & multi-pass idempotence");
+console.log("ok 17280-combination prefix stability & multi-pass idempotence");
 
 delete process.env.PI_LEVIATHAN_CONFIG;
 delete process.env[ENV_NAME];
@@ -8407,20 +8407,59 @@ console.log("ok hoist lays the sections out");
 	const withHoist = guardRun(beaten)?.messages ?? beaten;
 	assert.equal(JSON.stringify(withHoist[2]), JSON.stringify(withoutHoist[2]), "the stamped reply is byte-identical either way");
 
-	// turns: the fabricated block is matched by exact bytes next request, so the layout never writes into it.
+	// turns + hoist ordering: `true` / `"before"` places `<system_context>` on `turns[0]` ahead of
+	// the fabricated conversation, while `"after"` keeps `turns` untouched and leads the first real turn.
 	const turnsFile = join(tempDir, "hoist-turns.yml");
 	writeFileSync(turnsFile, "- user: q\n- assistant: a\n");
 	writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, turns: turnsFile }]);
 	await run(LEVIATHAN);
 	const fabricated = guardRun([hoistHead(), hoistTurn()])?.messages;
 	const fabricatedBlock = fabricated.slice(1, fabricated.length - 1);
+
+	// Default `hoist: true` resolves to `"before"` turns.
 	writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, turns: turnsFile, hoist: true }]);
 	await run(LEVIATHAN);
-	const laid = guardRun([hoistHead(), hoistTurn()])?.messages;
-	assert.equal(laid.length, fabricated.length, "the layout adds no message");
-	assert.equal(JSON.stringify(laid.slice(1, 1 + fabricatedBlock.length)), JSON.stringify(fabricatedBlock), "the fabricated block is byte-identical");
-	const realTurn = laid[laid.length - 1];
-	assert.equal(realTurn.content[0].text, `<${BLOCK_TAG}>`, "the block leads the first real turn");
+	const laidDefault = guardRun([hoistHead(), hoistTurn()])?.messages;
+	assert.equal(laidDefault.length, fabricated.length, "hoist true adds no message");
+	assert.equal(laidDefault[1].content[0].text, `<${BLOCK_TAG}>`, "hoist true defaults to before turns (leads turns[0])");
+	assert.equal(laidDefault[1].content.at(-1).text, "q", "turns[0] text follows the hoisted block");
+	assert.equal(JSON.stringify(laidDefault.slice(2, 1 + fabricatedBlock.length)), JSON.stringify(fabricatedBlock.slice(1)), "remaining fabricated turns are byte-identical");
+	assert.equal(JSON.stringify(laidDefault[laidDefault.length - 1]), JSON.stringify(hoistTurn()), "real user turn stays untouched in before mode");
+	assert.equal(guardRun(laidDefault), undefined, "hoist before + turns is a fixed point on second pass");
+
+	// Explicit `"before"` produces identical bytes to `true`.
+	writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, turns: turnsFile, hoist: "before" }]);
+	await run(LEVIATHAN);
+	const laidBefore = guardRun([hoistHead(), hoistTurn()])?.messages;
+	assert.equal(JSON.stringify(laidBefore), JSON.stringify(laidDefault), 'hoist "before" matches hoist true');
+
+	// Explicit `"after"` keeps the fabricated block byte-identical and leads the first real turn.
+	writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, turns: turnsFile, hoist: "after" }]);
+	await run(LEVIATHAN);
+	const laidAfter = guardRun([hoistHead(), hoistTurn()])?.messages;
+	assert.equal(laidAfter.length, fabricated.length, "hoist after adds no message");
+	assert.equal(JSON.stringify(laidAfter.slice(1, 1 + fabricatedBlock.length)), JSON.stringify(fabricatedBlock), "the fabricated block is byte-identical in after mode");
+	const realTurn = laidAfter[laidAfter.length - 1];
+	assert.equal(realTurn.content[0].text, `<${BLOCK_TAG}>`, "the block leads the first real turn in after mode");
+	assert.equal(guardRun(laidAfter), undefined, "hoist after + turns is a fixed point on second pass");
+
+	// With turns off, `"before"` and `"after"` both target the first real turn identically.
+	writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, hoist: "before" }]);
+	await run(LEVIATHAN);
+	const soloBefore = guardRun([hoistHead(), hoistTurn()])?.messages;
+	writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, hoist: "after" }]);
+	await run(LEVIATHAN);
+	const soloAfter = guardRun([hoistHead(), hoistTurn()])?.messages;
+	assert.equal(JSON.stringify(soloBefore), JSON.stringify(soloAfter), "without turns, before and after produce identical layouts");
+
+	// Compacted transcript with no real user turn yet: `"before"` still hoists onto `turns[0]`.
+	const compactedOnly = [hoistHead(), { role: "compactionSummary", summary: "Compacted", tokensBefore: 5000, timestamp: 1 }];
+	writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, turns: turnsFile, hoist: "before" }]);
+	await run(LEVIATHAN);
+	const compactedBefore = guardRun(compactedOnly)?.messages;
+	assert.deepEqual(compactedBefore[0].sections, { [PREAMBLE]: STOCK_PREAMBLE }, "before mode hoists onto turns[0] even ahead of compactionSummary with no real user turn");
+	assert.equal(compactedBefore[1].content[0].text, `<${BLOCK_TAG}>`, "hoisted block leads turns[0] ahead of compactionSummary");
+	assert.equal(guardRun(compactedBefore), undefined, "compacted before-mode layout is a fixed point");
 
 	// scrub sees the final layout: the head keeps only the preamble and the block still leads the turn.
 	writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, scrub: true, hoist: true }]);
@@ -8432,11 +8471,12 @@ console.log("ok hoist lays the sections out");
 console.log("ok hoist leaves the other slots alone");
 
 // The layout must survive the shapes the matrix cannot build: a fabricated block already in the
-// transcript, a block carrying sections a scrub file is meant to rewrite, and a second pass.
+// transcript (in both `"after"` and `"before"` order), a block carrying sections a scrub file is
+// meant to rewrite, and a second pass.
 {
 	const turnsFile = join(tempDir, "hoist-steady.yml");
 	writeFileSync(turnsFile, "- user: FAB q1\n- assistant: FAB a\n- user: FAB q2\n");
-	writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, turns: turnsFile, hoist: true }]);
+	writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, turns: turnsFile, hoist: "after" }]);
 	await run(LEVIATHAN);
 	// Request one splices the fabricated block; request two carries it in the transcript, which is the
 	// shape the held-block fast path serves.
@@ -8454,7 +8494,49 @@ console.log("ok hoist leaves the other slots alone");
 	assert.deepEqual(realTwo.content.slice(0, -1), realOne.content.slice(0, -1), "the block is byte-identical to the request before it");
 	assert.equal(JSON.stringify(second.messages.slice(1, 1 + fabricated.length)), JSON.stringify(fabricated), "and the fabricated block is untouched");
 
+	// Same steady-state transcript in `"before"` mode: hoists onto the held fabricated turn 0 without duplicating turns.
+	writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, turns: turnsFile, hoist: "before" }]);
+	await run(LEVIATHAN);
+	const beforeFirst = guardRun([hoistHead(), hoistTurn("REAL1")])?.messages;
+	assert.equal(beforeFirst[1].content[0].text, `<${BLOCK_TAG}>`, "before mode hoists onto turns[0]");
+	assert.equal(beforeFirst[1].content.at(-1).text, "FAB q1", "turns[0] keeps its own text after the block");
+	const beforeSteady = guardRun(steadyInput)?.messages;
+	assert.ok(beforeSteady, "steady-state request lays out in before mode");
+	assert.equal(beforeSteady.length, beforeFirst.length, "held fabricated block is not added twice in before mode");
+	assert.deepEqual(beforeSteady[1].content, beforeFirst[1].content, "turns[0] block is byte-identical across steady requests");
+	assert.equal(guardRun(beforeSteady), undefined, "steady before-mode output is a fixed point");
+
+	// Re-rendering a held block (e.g. cot form change between pass 1 and pass 2) preserves the hoisted
+	// prefix on `turns[0]` without losing the sections or duplicating turns.
+	const cotTurnsFile = join(tempDir, "hoist-cot-turns.yml");
+	writeFileSync(cotTurnsFile, "- user: FAB q1\n- assistant:\n    cot: secret reasoning\n    text: FAB a\n");
+	writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, turns: cotTurnsFile, cot: "toolcall:think", hoist: "before" }]);
+	await run(LEVIATHAN);
+	const pass1 = guardRun([hoistHead(), hoistTurn("REAL1")])?.messages;
+	assert.equal(pass1[1].content[0].text, `<${BLOCK_TAG}>`, "pass 1 hoists onto turns[0]");
+	// Withdraw the cot tool between pass 1 and pass 2 so the held block must re-render as text fences.
+	activeTools = activeTools.filter((name) => name !== "think");
+	const pass2 = guardRun(pass1)?.messages;
+	assert.ok(pass2, "cot fallback re-renders the held block once");
+	assert.equal(pass2[1].content[0].text, `<${BLOCK_TAG}>`, "preserved hoist prefix stays on turns[0] after re-render");
+	assert.equal(pass2[1].content.at(-1).text, "FAB q1", "turns[0] text stays intact after re-render");
+	assert.equal(pass2.filter((m) => m.role === "user").length, 2, "no duplicate turns after re-render");
+	assert.equal(guardRun(pass2), undefined, "re-rendered before-mode output settles on pass 3");
+	activeTools.push("think");
+
+	// Custom scrub rule matching `system_context`: second pass still recognizes the hoisted prefix on
+	// `turns[0]` and remains a fixed point.
+	const tagScrubFile = join(tempDir, "hoist-tag-scrub.yml");
+	writeFileSync(tagScrubFile, JSON.stringify({ scope: "system+user", rules: [{ match: "system_context", action: "first" }] }));
+	writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, turns: turnsFile, scrub: tagScrubFile, hoist: "before" }]);
+	await run(LEVIATHAN);
+	const tagScrubbed = guardRun([hoistHead(), hoistTurn("REAL1")])?.messages;
+	assert.ok(tagScrubbed, "tag-scrubbed before-mode request lays out");
+	assert.equal(guardRun(tagScrubbed), undefined, "tag-scrubbed before-mode request is a fixed point on second pass");
+
 	// A leading system message ahead of the fabrication moves the splice; the layout follows it.
+	writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, turns: turnsFile, hoist: "after" }]);
+	await run(LEVIATHAN);
 	const patch = { role: "system", content: "", sections: { skills: "<skills>\nZ\n</skills>" }, timestamp: 2 };
 	const shifted = guardRun([hoistHead(), patch, hoistTurn("REAL3")])?.messages;
 	assert.equal(shifted[shifted.length - 1].content[0].text, `<${BLOCK_TAG}>`, "the block still leads the real turn");
@@ -8501,6 +8583,10 @@ console.log("ok hoist keeps the scrub provenance");
 	await command.handler("hoist on", ctx);
 	assert.equal(ctx.ui.notes.at(-1)[1], "hoist on", "the command sets the slot");
 	assert.equal(guardRun([hoistHead(), hoistTurn()])?.messages[1].content[0].text, `<${BLOCK_TAG}>`, "and the request is laid out");
+	await command.handler("hoist before", ctx);
+	assert.equal(ctx.ui.notes.at(-1)[1], "hoist before", "the command sets before mode");
+	await command.handler("hoist after", ctx);
+	assert.equal(ctx.ui.notes.at(-1)[1], "hoist after", "the command sets after mode");
 	await command.handler("hoist off", ctx);
 	assert.equal(ctx.ui.notes.at(-1)[1], "hoist off", "and clears it again");
 	assert.equal(guardRun([hoistHead(), hoistTurn()]), undefined, "off restores the head");
