@@ -10045,4 +10045,298 @@ console.log("ok prune");
 }
 console.log("ok sections");
 
+// Scrub rule options: word boundary guard & framed ignoreCase.
+{
+	const err = (doc) => parseScrub(JSON.stringify(doc)).error;
+	assert.match(err({ rules: [{ match: "pi", action: "replace", text: "agent", word: "yes" }] }), /word must be a boolean/);
+	assert.match(err({ rules: [{ match: "pi", action: "replace", text: "agent", ignoreCase: 1 }] }), /ignoreCase must be a boolean/);
+	assert.match(err({ rules: [{ match: "://", action: "replace", text: ":::", word: true }] }), /word requires match to start or end/);
+	assert.match(err({ rules: [{ match: "pi", action: "first", ignoreCase: true }] }), /already case-insensitive/);
+	assert.match(err({ rules: [{ match: "pi", action: "zw", ignoreCase: false }] }), /already case-insensitive/);
+
+	const explicitFalse = parseScrub(JSON.stringify({ rules: [{ match: "pi", action: "replace", text: "agent", word: false, ignoreCase: false }] }));
+	assert.ok(explicitFalse.spec, "explicit false flags parse cleanly");
+	assert.equal(scrubText("Pi pip pi", explicitFalse.spec), `Pi ${BJOIN}agent${FRAME_CLOSE}p ${BJOIN}agent${FRAME_CLOSE}`);
+
+	// Core pi / Pi / PI / pi:// scenario without hitting pip / api / pi2 / NFD / astral letters.
+	const piSpec = parseScrub(
+		JSON.stringify({
+			scope: "system+user",
+			tools: ["*"],
+			rules: [
+				{ match: "pi://", action: "replace", text: "app://", word: true, ignoreCase: true },
+				{ match: "pi", action: "replace", text: "agent", word: true, ignoreCase: true },
+				{ match: ".cfg", action: "replace", text: ".conf", word: true, ignoreCase: true },
+			],
+		}),
+	).spec;
+	assert.ok(piSpec, "pi word + ignoreCase spec parses");
+	const agentF = `${BJOIN}agent${FRAME_CLOSE}`;
+	const appF = `${BJOIN}app://${FRAME_CLOSE}`;
+	const confF = `${BJOIN}.conf${FRAME_CLOSE}`;
+
+	const sample = "Use pi, Pi, PI, (pi), pi_agent, my_pi, pi/foo, pi-bar, pi://docs, PI://ref, .cfg/a; keep pip, api, pi2, 2pi, api://x, pi\u0301, \ud835\udc00pi, pi\ud835\udc00, .cfgs.";
+	const scrubbed = scrubText(sample, piSpec);
+	assert.equal(
+		scrubbed,
+		`Use ${agentF}, ${agentF}, ${agentF}, (${agentF}), ${agentF}_agent, my_${agentF}, ${agentF}/foo, ${agentF}-bar, ${appF}docs, ${appF}ref, ${confF}/a; keep pip, api, pi2, 2pi, api://x, pi\u0301, \ud835\udc00pi, pi\ud835\udc00, .cfgs.`,
+	);
+	assert.equal(scrubText(scrubbed, piSpec), scrubbed, "word + ignoreCase scrub is idempotent on pass 2");
+	assert.equal(stripScrub(agentF, piSpec), "pi", "stripScrub recovers declared match spelling");
+	assert.equal(stripScrub(appF, piSpec), "pi://", "stripScrub recovers pi://");
+
+	// Marker action with word: true preserves original case and skips substrings.
+	const markerWord = parseScrub(JSON.stringify({ rules: [{ match: "pi", action: "first", word: true }] })).spec;
+	assert.equal(scrubText("Pi pip pi api PI_1", markerWord), `P${ZW}i pip p${ZW}i api P${ZW}I_1`);
+	assert.equal(scrubText(scrubText("Pi pip pi api PI_1", markerWord), markerWord), `P${ZW}i pip p${ZW}i api P${ZW}I_1`);
+
+	// Generated rules (delimiter & prandom) with word + ignoreCase keep identical static payload.
+	const delimBase = parseScrub(JSON.stringify({ rules: [{ match: "abcd", action: "delimiter", delimiters: ["|"] }] })).spec;
+	const delimOpt = parseScrub(JSON.stringify({ rules: [{ match: "abcd", action: "delimiter", delimiters: ["|"], word: true, ignoreCase: true }] })).spec;
+	assert.equal(delimOpt.rules[0].output, delimBase.rules[0].output, "word/ignoreCase do not alter delimiter payload");
+	const delimOut = scrubText("ABCD xabcd abcdx abcd", delimOpt);
+	assert.equal(delimOut, `${delimOpt.rules[0].output} xabcd abcdx ${delimOpt.rules[0].output}`);
+	assert.equal(scrubText(delimOut, delimOpt), delimOut, "delimiter word + ignoreCase is idempotent");
+
+	const prandBase = parseScrub(JSON.stringify({ rules: [{ match: "abcd", action: "prandom", steps: [{ op: "swap", count: 1 }] }] })).spec;
+	const prandOpt = parseScrub(JSON.stringify({ rules: [{ match: "abcd", action: "prandom", steps: [{ op: "swap", count: 1 }], word: true, ignoreCase: true }] })).spec;
+	assert.equal(prandOpt.rules[0].output, prandBase.rules[0].output, "word/ignoreCase do not alter prandom payload");
+	assert.equal(scrubText("ABCD abcd1", prandOpt), `${prandOpt.rules[0].output} abcd1`);
+
+	// Pass-2 idempotence across adjacent framed and marker atoms whose surface flips word-ness!
+	const crossAtom = parseScrub(
+		JSON.stringify({
+			rules: [
+				{ match: "foo", action: "replace", text: "---" },
+				{ match: "bar", action: "first" },
+				{ match: "pi", action: "replace", text: "agent", word: true, ignoreCase: true },
+			],
+		}),
+	).spec;
+	for (const input of ["foopi", "pifoo", "barpi", "pibar", "foo pi", "pi foo"]) {
+		const p1 = scrubText(input, crossAtom);
+		const p2 = scrubText(p1, crossAtom);
+		assert.equal(p2, p1, `cross-atom word boundary stays idempotent for ${JSON.stringify(input)}`);
+	}
+	assert.equal(scrubText("foopi", crossAtom), `${BJOIN}---${FRAME_CLOSE}pi`, "adjacent non-word replacement does not unlock word match");
+	assert.equal(scrubText("pifoo", crossAtom), `pi${BJOIN}---${FRAME_CLOSE}`, "trailing non-word replacement does not unlock word match");
+
+	// shorterAt fallback when a longer word-bounded rule is rejected at the same index.
+	const shorterInsens = parseScrub(
+		JSON.stringify({
+			rules: [
+				{ match: "pi", action: "first", word: true },
+				{ match: "p", action: "replace", text: "q", ignoreCase: true },
+			],
+		}),
+	).spec;
+	assert.equal(scrubText("pip", shorterInsens), `${BJOIN}q${FRAME_CLOSE}i${BJOIN}q${FRAME_CLOSE}`, "insensitive scan falls back to shorter rule");
+
+	const shorterSens = parseScrub(
+		JSON.stringify({
+			rules: [
+				{ match: "PI", action: "replace", text: "XX", word: true },
+				{ match: "P", action: "replace", text: "Q" },
+			],
+		}),
+	).spec;
+	assert.equal(scrubText("PIP", shorterSens), `${BJOIN}Q${FRAME_CLOSE}I${BJOIN}Q${FRAME_CLOSE}`, "sensitive scan falls back to shorter rule");
+
+	// Adversarial regressions: U+0345 /iu grapheme-break folding & ignoreCase witness case-collision repair.
+	const ypogDelim = parseScrub(
+		JSON.stringify({
+			rules: [
+				{ match: "\u03b9", action: "replace", text: "X", ignoreCase: true },
+				{ match: "ab", action: "delimiter", delimiters: ["|"] },
+			],
+		}),
+	).spec;
+	const ypogP1 = scrubText("ab\u0345", ypogDelim);
+	assert.equal(ypogP1, `ab${BJOIN}X${FRAME_CLOSE}`);
+	assert.equal(scrubText(ypogP1, ypogDelim), ypogP1, "U+0345 ignoreCase atom stays idempotent with delimiter");
+
+	const ypogPrand = parseScrub(
+		JSON.stringify({
+			rules: [
+				{ match: "\u0399", action: "replace", text: "Z", ignoreCase: true },
+				{ match: "abcd", action: "prandom", steps: [{ op: "swap", count: 1 }] },
+			],
+		}),
+	).spec;
+	const ypogQ1 = scrubText("abcd\u0345", ypogPrand);
+	assert.equal(ypogQ1, `abcd${BJOIN}Z${FRAME_CLOSE}`);
+	assert.equal(scrubText(ypogQ1, ypogPrand), ypogQ1, "U+0345 ignoreCase atom stays idempotent with prandom");
+
+	const alignCaseA = parseScrub(
+		JSON.stringify({
+			rules: [
+				{ match: "a\nb", action: "replace", text: "X", ignoreCase: true },
+				{ match: "a\nbc", action: "replace", text: "Y" },
+			],
+		}),
+	).spec;
+	const headCaseA = scrubText("a\nBc", alignCaseA);
+	assert.equal(personaAligned("a", headCaseA, alignCaseA), true, "personaAligned handles ignoreCase newline atom near sensitive rule");
+	assert.equal(scrubText(personaWitness("a", headCaseA, alignCaseA), alignCaseA), headCaseA, "personaWitness recovers valid forward witness");
+
+	const alignCaseMix = parseScrub(
+		JSON.stringify({
+			rules: [
+				{ match: "a\nxy", action: "replace", text: "X", ignoreCase: true },
+				{ match: "a\nxyc", action: "replace", text: "Y" },
+				{ match: "a\nXYc", action: "replace", text: "Z" },
+			],
+		}),
+	).spec;
+	const headCaseMix = scrubText("a\nXyc", alignCaseMix);
+	assert.equal(personaAligned("a", headCaseMix, alignCaseMix), true, "personaAligned handles mixed-case repair across multiple sensitive rules");
+
+	const alignCaseB = parseScrub(
+		JSON.stringify({
+			rules: [
+				{ match: "a\n\nb", action: "replace", text: "X", ignoreCase: true },
+				{ match: "qa", action: "replace", text: "Y" },
+			],
+		}),
+	).spec;
+	const headCaseB = scrubText("qA\n\nB", alignCaseB);
+	assert.equal(guidanceAligned("B", headCaseB, alignCaseB), true, "guidanceAligned handles ignoreCase newline atom near sensitive rule");
+
+	const ypogProsg = parseScrub(
+		JSON.stringify({
+			rules: [
+				{ match: "\u1fbe", action: "replace", text: "X", ignoreCase: true },
+				{ match: "ab", action: "delimiter", delimiters: ["|"] },
+			],
+		}),
+	).spec;
+	const ypogR1 = scrubText("ab\u0345", ypogProsg);
+	assert.equal(ypogR1, `ab${BJOIN}X${FRAME_CLOSE}`);
+	assert.equal(scrubText(ypogR1, ypogProsg), ypogR1, "U+1FBE ignoreCase atom stays idempotent with U+0345");
+
+	const ypogGb11 = parseScrub(
+		JSON.stringify({
+			rules: [
+				{ match: "👩\u03b9", action: "replace", text: "X", ignoreCase: true },
+				{ match: "👩ab", action: "delimiter", delimiters: ["|"] },
+			],
+		}),
+	).spec;
+	const gb11P1 = scrubText("👩\u0345\u200d👩ab", ypogGb11);
+	assert.equal(gb11P1, `${BJOIN}X${FRAME_CLOSE}\u200d👩ab`);
+	assert.equal(scrubText(gb11P1, ypogGb11), gb11P1, "non-leading U+0345 GB11 chain stays idempotent on pass 2");
+
+	const alignAstral = parseScrub(
+		JSON.stringify({
+			rules: [
+				{ match: "a\n\u{10400}", action: "replace", text: "X", ignoreCase: true },
+				{ match: "a\n\u{10400}c", action: "replace", text: "Y" },
+			],
+		}),
+	).spec;
+	const headAstral = scrubText("a\n\u{10428}c", alignAstral);
+	assert.equal(personaAligned("a", headAstral, alignAstral), true, "personaAligned handles astral case-flipping witness repair");
+
+	const alignMasked = parseScrub(
+		JSON.stringify({
+			rules: [
+				{ match: "zzza\n", action: "replace", text: "W", word: true },
+				{ match: "a\nbc", action: "replace", text: "Y" },
+				{ match: "a\nb", action: "replace", text: "X", ignoreCase: true },
+			],
+		}),
+	).spec;
+	const headMasked = scrubText("qzzza\nBc", alignMasked);
+	assert.equal(personaAligned("qzzza", headMasked, alignMasked), true, "repairCaseWitness is not masked by non-flippable overlapping sensitive rule");
+
+	const circledLeft = parseScrub(
+		JSON.stringify({
+			rules: [
+				{ match: "\u24dc", action: "replace", text: "X", ignoreCase: true },
+				{ match: "👩ab", action: "delimiter", delimiters: ["|"] },
+			],
+		}),
+	).spec;
+	const circledL1 = scrubText("\u24c2\u200d👩ab", circledLeft);
+	assert.equal(circledL1, `${BJOIN}X${FRAME_CLOSE}\u200d👩ab`);
+	assert.equal(scrubText(circledL1, circledLeft), circledL1, "U+24C2/U+24DC left GB11 chain stays idempotent on pass 2");
+
+	const circledRight = parseScrub(
+		JSON.stringify({
+			rules: [
+				{ match: "\u24dc", action: "replace", text: "X", ignoreCase: true },
+				{ match: "ab👩\u200d", action: "delimiter", delimiters: ["|"] },
+			],
+		}),
+	).spec;
+	const circledR1 = scrubText("ab👩\u200d\u24c2", circledRight);
+	assert.equal(circledR1, `ab👩\u200d${BJOIN}X${FRAME_CLOSE}`);
+	assert.equal(scrubText(circledR1, circledRight), circledR1, "U+24C2/U+24DC right GB11 chain stays idempotent on pass 2");
+
+	const alignSharpS = parseScrub(
+		JSON.stringify({
+			rules: [
+				{ match: "a\n\u00df", action: "replace", text: "X", ignoreCase: true },
+				{ match: "a\n\u00dfc", action: "replace", text: "Y" },
+			],
+		}),
+	).spec;
+	const headSharpS = scrubText("a\n\u1e9ec", alignSharpS);
+	assert.equal(personaAligned("a", headSharpS, alignSharpS), true, "personaAligned handles ß/ẞ /iu dead-spot case repair");
+
+	const alignKelvin = parseScrub(
+		JSON.stringify({
+			rules: [
+				{ match: "a\nk", action: "replace", text: "X", ignoreCase: true },
+				{ match: "a\nkc", action: "replace", text: "Y" },
+				{ match: "a\nKcd", action: "replace", text: "Z" },
+			],
+		}),
+	).spec;
+	const headKelvin = scrubText("a\n\u212acd", alignKelvin);
+	assert.equal(personaAligned("a", headKelvin, alignKelvin), true, "personaAligned handles 3-way k/K/K /iu case repair");
+
+	const alignGenGuide = parseScrub(
+		JSON.stringify({
+			rules: [
+				{ match: "\u03b9\n\nb", action: "replace", text: "X", ignoreCase: true },
+				{ match: "ab", action: "delimiter", delimiters: ["|"] },
+			],
+		}),
+	).spec;
+	const headGenGuide = scrubText("ab\u0345\n\nb", alignGenGuide);
+	assert.equal(guidanceAligned("b", headGenGuide, alignGenGuide), true, "guidanceAligned preserves adjacent delimiter via joinVariant");
+
+	const alignGenPersona = parseScrub(
+		JSON.stringify({
+			rules: [
+				{ match: "a\n\u24dc", action: "replace", text: "X", ignoreCase: true },
+				{ match: "👩cd", action: "delimiter", delimiters: ["|"] },
+			],
+		}),
+	).spec;
+	const headGenPersona = scrubText("a\n\u24c2\u200d👩cd", alignGenPersona);
+	assert.equal(personaAligned("a", headGenPersona, alignGenPersona), true, "personaAligned preserves adjacent delimiter via joinVariant");
+
+	// personaAligned & scrubMessages (including tools descriptions) with word + ignoreCase.
+	const alignedHead = scrubText("Pi helper\nbody", piSpec);
+	assert.equal(personaAligned("Pi helper", alignedHead, piSpec), true, "personaAligned recognizes ignoreCase + word framed head");
+
+	const toolMsgs = [
+		{
+			role: "system",
+			content: "Use Pi and pip.",
+			toolsAdded: [{ name: "demo", description: "Reads pi://docs via pip", parameters: { type: "object", properties: { p: { type: "string", description: "PI path (not api://)" } } } }],
+			timestamp: 1,
+		},
+	];
+	const scrubbedMsgs = scrubMessages(toolMsgs, piSpec);
+	assert.ok(scrubbedMsgs, "scrubMessages rewrites system content and tool descriptions");
+	assert.equal(scrubbedMsgs[0].content, `Use ${agentF} and pip.`);
+	assert.equal(scrubbedMsgs[0].toolsAdded[0].description, `Reads ${appF}docs via pip`);
+	assert.equal(scrubbedMsgs[0].toolsAdded[0].parameters.properties.p.description, `${agentF} path (not api://)`);
+	assert.equal(scrubMessages(scrubbedMsgs, piSpec), undefined, "scrubMessages with word + ignoreCase settles on pass 2");
+}
+console.log("ok scrub word+ignoreCase");
+
 console.log("ok all");

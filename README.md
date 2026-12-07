@@ -331,12 +331,11 @@ matches a generated payload contains. A `jitter` step can therefore duplicate a 
 letting another rule rewrite that source inside the frame. A complete current output is reserved syntax;
 unknown or incomplete frames retain their bytes and their bodies are scanned as ordinary text.
 
-Framed actions match the source's exact spelling. Marker actions retain case-insensitive Unicode
-matching and keep the letters they read. `delimiter` and `prandom` require both ends of a source hit
-to be native grapheme boundaries under every surface/source reading of current atoms. This includes
-the displayed bytes and all partial source expansions, so a legacy rewrite cannot activate a skipped
-hit on a later pass. Each owned marker inside a marker atom contributes an independent present/removed
-choice for this check. Atom bodies stay protected in the output.
+Framed actions match the source's exact spelling by default; setting `ignoreCase: true` on a framed rule (`replace`, `delimiter`, or `prandom`) enables Unicode case-insensitive matching while still emitting the rule's single canonical frame (and reversing to its declared `match` spelling). Marker actions are already case-insensitive and take no `ignoreCase` key.
+
+Any rule may set `word: true` to require Unicode word boundaries (`[\p{L}\p{N}\p{M}]`) on whichever end(s) of `match` start or end with a letter, digit, or combining mark. For example, `match: "pi"` with `word: true` matches `pi`, `(pi)`, `pi_agent`, and `pi/foo` while leaving `pip`, `api`, and `pi2` untouched, and `match: "pi://"` with `word: true` guards only its left edge so `pi://docs` matches while `api://docs` does not. A `word: true` rule whose `match` neither starts nor ends with a letter, digit, or combining mark is rejected at parse time.
+
+`delimiter` and `prandom` additionally require both ends of a source hit to be native grapheme boundaries under every surface/source reading of current atoms. This includes the displayed bytes and all partial source expansions, so a legacy rewrite cannot activate a skipped hit on a later pass. Each owned marker inside a marker atom contributes an independent present/removed choice for this check. Atom bodies stay protected in the output.
 
 The boundary walk keeps deduplicated trailing graphemes, with limits of 64 contexts and 1,048,576
 retained UTF-16 code units. It checks context peaks before native grapheme resets, including those

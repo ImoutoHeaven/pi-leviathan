@@ -26,10 +26,19 @@ function atomSource(atom, spec) {
 	return spec.atomSourceWord.get(atom.atom) ?? atom.atom;
 }
 
+export function joinVariant(source) {
+	return source.replace(/[\u0399\u03b9\u1fbe]/g, "\u0345").replace(/\u24dc/g, "\u24c2");
+}
+
 function atomBranches(atom, spec) {
 	const bytes = atom.atom;
 	const source = atomSource(atom, spec);
-	return source === bytes ? [bytes] : [bytes, source];
+	const branches = source === bytes ? [bytes] : [bytes, source];
+	if (!atom.loose && spec.atomIgnoreCase?.has(bytes)) {
+		const joined = joinVariant(source);
+		if (joined !== source) branches.push(joined);
+	}
+	return branches;
 }
 
 function overBudget(tails) {

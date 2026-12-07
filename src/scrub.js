@@ -31,8 +31,9 @@ import { cachedFile, parseJsonOrYaml } from "./yaml-cache.js";
 export { applyAction, BJOIN, CGJ, FRAME_CLOSE, SCRUB_ACTIONS, SCRUB_SCOPES, SHY, stripMarkers, stripWritten, ZW };
 
 const DOC_KEYS = Object.freeze(["scope", "rules", "field", "tools"]);
-const RULE_KEYS = Object.freeze(["match", "action", "text", "delimiters", "select", "steps"]);
+const RULE_KEYS = Object.freeze(["match", "action", "text", "delimiters", "select", "steps", "word", "ignoreCase"]);
 const FIELD_ACTIONS = Object.freeze(["zw", "first", "soft", "cgj"]);
+const WORD_CHAR = /^[\p{L}\p{N}\p{M}]$/u;
 const SINGLE_SCHEMA_KEYS = Object.freeze([
 	"additionalItems",
 	"additionalProperties",
@@ -75,40 +76,65 @@ function compileToolPattern(pattern) {
 	return nativeRegExp(`^${body}$`, "i");
 }
 
+function codePointAtStr(text, index) {
+	const cp = text.codePointAt(index);
+	return cp === undefined ? "" : String.fromCodePoint(cp);
+}
+
+function codePointBefore(text, index) {
+	if (index <= 0) return "";
+	const lo = text.charCodeAt(index - 1);
+	if (lo >= 0xdc00 && lo <= 0xdfff && index >= 2) {
+		const hi = text.charCodeAt(index - 2);
+		if (hi >= 0xd800 && hi <= 0xdbff) return text.slice(index - 2, index);
+	}
+	return text[index - 1];
+}
+
+function alternation(entries) {
+	return entries.map((rule) => escapeRegExp(rule.match)).join("|") || "(?!)";
+}
+
+function makeScan(entries, ignoreCase) {
+	const lookupMap = ignoreCase ? null : new Map(entries.map((rule) => [rule.match, rule]));
+	const matchers = ignoreCase
+		? entries.map((rule) => ({ rule, test: nativeRegExp(`^(?:${escapeRegExp(rule.match)})$`, "iu") }))
+		: null;
+	const sticky = entries.map((rule) => ({ rule, test: nativeRegExp(escapeRegExp(rule.match), ignoreCase ? "yiu" : "yu") }));
+	return {
+		regex: nativeRegExp(alternation(entries), ignoreCase ? "giu" : "gu"),
+		lookup: ignoreCase ? (hit) => matchers.find((entry) => entry.test.test(hit))?.rule : (hit) => lookupMap.get(hit),
+		shorterAt(index, value, accept, rejected) {
+			for (const entry of sticky) {
+				if (entry.rule === rejected) continue;
+				entry.test.lastIndex = index;
+				const hit = entry.test.exec(value);
+				if (!hit) continue;
+				const candidate = { index, length: hit[0].length, rule: entry.rule };
+				if (accept(candidate)) return candidate;
+			}
+			return undefined;
+		},
+	};
+}
+
 function build(scope, rules, tools = null) {
 	const sorted = [...rules].sort((a, b) => {
 		const length = b.match.length - a.match.length;
 		if (length !== 0) return length;
 		return a.match < b.match ? -1 : a.match > b.match ? 1 : 0;
 	});
-	const alternation = (entries) => entries.map((rule) => escapeRegExp(rule.match)).join("|") || "(?!)";
 	const anyMatch = nativeRegExp(alternation(sorted), "iu");
-	const loose = sorted.filter((rule) => !rule.framed);
-	const exact = sorted.filter((rule) => rule.framed);
-	const matchers = loose.map((rule) => ({ rule, test: nativeRegExp(`^(?:${escapeRegExp(rule.match)})$`, "iu") }));
-	const exactRules = new Map(exact.map((rule) => [rule.match, rule]));
-	const sticky = exact.map((rule) => ({ rule, test: nativeRegExp(escapeRegExp(rule.match), "yu") }));
-	const scans = [
-		{ regex: nativeRegExp(alternation(loose), "giu"), lookup: (hit) => matchers.find((entry) => entry.test.test(hit))?.rule },
-		{
-			regex: nativeRegExp(alternation(exact), "gu"),
-			lookup: (hit) => exactRules.get(hit),
-			shorterAt(index, value, accept) {
-				for (const entry of sticky) {
-					entry.test.lastIndex = index;
-					const hit = entry.test.exec(value);
-					if (!hit) continue;
-					const candidate = { index, length: hit[0].length, rule: entry.rule };
-					if (accept(candidate)) return candidate;
-				}
-				return undefined;
-			},
-		},
-	];
+	const insensitive = sorted.filter((rule) => !rule.framed || rule.ignoreCase);
+	const sensitive = sorted.filter((rule) => rule.framed && !rule.ignoreCase);
+	const scans = [];
+	if (insensitive.length > 0) scans.push(makeScan(insensitive, true));
+	if (sensitive.length > 0) scans.push(makeScan(sensitive, false));
 	const reverse = new Map();
 	for (const rule of sorted) if (rule.framed) reverse.set(rule.payload, rule.match);
 	const atomSourceWord = new Map();
 	const atomSourceWordFolded = new Map();
+	const atomIgnoreCase = new Set();
 	const atoms = [];
 	for (const rule of sorted) {
 		const atom = rule.framed ? rule.output : applyAction(rule.action, rule.match);
@@ -117,9 +143,10 @@ function build(scope, rules, tools = null) {
 		if (!looseRule && !atomSourceWord.has(atom)) {
 			atomSourceWord.set(atom, rule.match);
 			atomSourceWordFolded.set(atom.toLowerCase(), rule.match);
+			if (rule.ignoreCase) atomIgnoreCase.add(atom);
 		}
 		if (atoms.some((known) => known.atom === atom)) continue;
-		atoms.push({ atom, loose: looseRule, test: nativeRegExp(`^(?:${escapeRegExp(atom)})$`, "iu") });
+		atoms.push({ atom, loose: looseRule, ignoreCase: Boolean(rule.ignoreCase), test: nativeRegExp(`^(?:${escapeRegExp(atom)})$`, "iu") });
 	}
 	const atomPattern = atoms
 		.slice()
@@ -138,15 +165,33 @@ function build(scope, rules, tools = null) {
 		reverse,
 		atomSourceWord,
 		atomSourceWordFolded,
+		atomIgnoreCase,
 		atoms,
 		atomRegex: nativeRegExp(atomPattern, "giu"),
 	};
 }
 
-function rewriteIn(text, spec, native, base) {
+function atomEdgeChar(part, spec, fromEnd) {
+	if (!part || part.atom === undefined) return "";
+	const source = part.loose ? stripWritten(part.atom) : (spec.atomSourceWord.get(part.atom) ?? part.atom);
+	if (source.length === 0) return "";
+	return fromEnd ? codePointBefore(source, source.length) : codePointAtStr(source, 0);
+}
+
+function rewriteIn(text, spec, native, base, leftChar = "", rightChar = "") {
 	const state = spec.scans.map((scan) => ({ scan, at: 0, hit: null, done: false }));
-	const whole_ = (candidate) => {
-		if (!candidate.rule.generated) return true;
+	const eligible = (candidate) => {
+		const { rule } = candidate;
+		if (rule.wordLeft) {
+			const prev = candidate.index > 0 ? codePointBefore(text, candidate.index) : leftChar;
+			if (prev && WORD_CHAR.test(prev)) return false;
+		}
+		if (rule.wordRight) {
+			const end = candidate.index + candidate.length;
+			const next = end < text.length ? codePointAtStr(text, end) : rightChar;
+			if (next && WORD_CHAR.test(next)) return false;
+		}
+		if (!rule.generated) return true;
 		const marks = native();
 		if (!marks) return false;
 		return marks[base + candidate.index] === 1 && marks[base + candidate.index + candidate.length] === 1;
@@ -166,11 +211,11 @@ function rewriteIn(text, spec, native, base) {
 				continue;
 			}
 			const hit = { index: found.index, length: found[0].length, rule };
-			if (whole_(hit)) {
+			if (eligible(hit)) {
 				entry.hit = hit;
 				return;
 			}
-			const shorter = entry.scan.shorterAt?.(found.index, text, whole_);
+			const shorter = entry.scan.shorterAt?.(found.index, text, eligible, rule);
 			if (shorter) {
 				entry.hit = shorter;
 				return;
@@ -234,9 +279,12 @@ export function scrubText(text, spec) {
 	if (parts.length === 1 && parts[0].text !== undefined) return rewriteIn(parts[0].text, spec, native, 0);
 	let base = 0;
 	const out = [];
-	for (const part of parts) {
+	for (let i = 0; i < parts.length; i++) {
+		const part = parts[i];
 		if (part.text !== undefined) {
-			out.push(rewriteIn(part.text, spec, native, base));
+			const leftChar = i > 0 ? atomEdgeChar(parts[i - 1], spec, true) : "";
+			const rightChar = i + 1 < parts.length ? atomEdgeChar(parts[i + 1], spec, false) : "";
+			out.push(rewriteIn(part.text, spec, native, base, leftChar, rightChar));
 			base += part.text.length;
 			continue;
 		}
@@ -278,13 +326,26 @@ function readRule(value, at, matches) {
 	if (WRITTEN_MARK.test(match)) return { error: `${at}: match carries a marker this file writes` };
 	if (match.includes(BJOIN)) return { error: `${at}: match carries a joiner` };
 	if (!SCRUB_ACTIONS.includes(value.action)) return { error: `${at}: action must be one of ${SCRUB_ACTIONS.join(", ")}` };
+	if (value.word !== undefined && typeof value.word !== "boolean") return { error: `${at}: word must be a boolean` };
+	if (value.ignoreCase !== undefined && typeof value.ignoreCase !== "boolean") return { error: `${at}: ignoreCase must be a boolean` };
+	const word = value.word === true;
+	const wordLeft = word && WORD_CHAR.test(codePointAtStr(match, 0));
+	const wordRight = word && WORD_CHAR.test(codePointBefore(match, match.length));
+	if (word && !wordLeft && !wordRight) {
+		return { error: `${at}: word requires match to start or end with a letter, digit or combining mark` };
+	}
+	const ignoreCase = value.ignoreCase === true;
+	const matchOpts = {
+		...(word ? { word: true, wordLeft, wordRight } : {}),
+		...(ignoreCase ? { ignoreCase: true } : {}),
+	};
 	if (value.action === "replace") {
 		if (value.delimiters !== undefined || value.select !== undefined || value.steps !== undefined) {
 			return { error: `${at}: replace takes no delimiters, select or steps` };
 		}
 		const text = value.text;
 		if (typeof text !== "string" || text.length === 0) return { error: `${at}: replace needs a non-empty text` };
-		return kept(framedRule(match, "replace", text, { text }, at), matches);
+		return kept(framedRule(match, "replace", text, { text, ...matchOpts }, at), matches);
 	}
 	if (value.action === "delimiter") {
 		if (value.text !== undefined || value.steps !== undefined) return { error: `${at}: delimiter takes delimiters and select, not text or steps` };
@@ -292,7 +353,7 @@ function readRule(value, at, matches) {
 		if (read.error) return { error: read.error };
 		const stream = streamOf(seedOf({ match, delimiters: read.delimiters, select: read.select }));
 		const payload = insertDelimiters(graphemes(match), read.delimiters, read.select, stream).join("");
-		return kept(framedRule(match, "delimiter", payload, { delimiters: read.delimiters, select: read.select, generated: true }, at), matches);
+		return kept(framedRule(match, "delimiter", payload, { delimiters: read.delimiters, select: read.select, generated: true, ...matchOpts }, at), matches);
 	}
 	if (value.action === "prandom") {
 		if (value.text !== undefined || value.delimiters !== undefined || value.select !== undefined) {
@@ -308,10 +369,13 @@ function readRule(value, at, matches) {
 			if (stepped.error) return { error: `${at}: ${stepped.error}` };
 			clusters = graphemes(stepped.clusters.join(""));
 		}
-		return kept(framedRule(match, "prandom", clusters.join(""), { steps: read.steps, generated: true }, at), matches);
+		return kept(framedRule(match, "prandom", clusters.join(""), { steps: read.steps, generated: true, ...matchOpts }, at), matches);
 	}
 	if (value.text !== undefined || value.delimiters !== undefined || value.select !== undefined || value.steps !== undefined) {
 		return { error: `${at}: ${value.action} takes no text, delimiters, select or steps` };
+	}
+	if (value.ignoreCase !== undefined) {
+		return { error: `${at}: ${value.action} is already case-insensitive and takes no ignoreCase` };
 	}
 	if (applyAction(value.action, match) === match) {
 		return { error: `${at}: ${value.action} cannot mark ${JSON.stringify(match)}, so the rule would never fire` };
@@ -319,7 +383,7 @@ function readRule(value, at, matches) {
 	if (!marksTouchWords(applyAction(value.action, match))) {
 		return { error: `${at}: ${value.action} on ${JSON.stringify(match)} would leave a marker with no word to sit against` };
 	}
-	const rule = { match, action: value.action };
+	const rule = { match, action: value.action, ...(word ? { word: true, wordLeft, wordRight } : {}) };
 	matches.push(rule);
 	return { rule };
 }
