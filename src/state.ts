@@ -13,6 +13,7 @@ const GLYPHS = Object.freeze({
 	cotprompt: "\u{1F4D0}",
 	hoist: "\u{1F9F1}",
 	prune: "\u2702\uFE0F",
+	sections: "\u{1F9E9}",
 });
 
 const PROCESS_ANSWER = Symbol.for("pi-leviathan.process-answer");
@@ -41,6 +42,8 @@ export type Decision = {
 	scrub: any | null;
 	pruneSpec: string | false;
 	prune: any | null;
+	sectionsSpec: string | false;
+	sections: any | null;
 	cot: string;
 	cotNames: string[];
 	cotForm: CotForm;
@@ -50,8 +53,10 @@ export type Decision = {
 	scrubError: string | null;
 	gateError: string | null;
 	pruneError: string | null;
+	sectionsError: string | null;
 	turnsPath: string | null;
 	promptPath: string | null;
+	sectionsPath: string | null;
 	sources: Record<string, string>;
 	ruleIndex: number;
 	inherit: string;
@@ -70,6 +75,7 @@ export type Settings = {
 	forge?: boolean;
 	scrub?: string | false;
 	prune?: string | false;
+	sections?: string | false;
 	cot?: string;
 	inherit?: string;
 };
@@ -84,11 +90,13 @@ export type State = {
 		persona: string | false;
 		turns: string | false;
 		scrub: string | false;
+		sections: string | false;
 		cotprompt: boolean;
 		delivered: boolean;
 		prompted: boolean;
 		injected: boolean;
 		scrubbed: boolean;
+		sectionsDelivered: boolean;
 	} | null;
 	decision: Decision | null;
 	// Captured when building a request so gate calls read the table that request actually used.
@@ -168,6 +176,7 @@ export function slotValue(current: Decision, slot: string) {
 	if (slot === "scrub") return current.scrubSpec;
 	if (slot === "gate") return current.gateSpec;
 	if (slot === "prune") return current.pruneSpec;
+	if (slot === "sections") return current.sectionsSpec;
 	return current[slot as keyof Decision];
 }
 
@@ -178,6 +187,7 @@ export function footerState(current: Decision, delivery: State["delivery"], prun
 		Boolean(current.scrubError) ||
 		Boolean(current.gateError) ||
 		Boolean(current.pruneError) ||
+		Boolean(current.sectionsError) ||
 		Boolean(current.prune && pruneFailed) ||
 		(current.persona !== false && !current.text) ||
 		Boolean(
@@ -185,10 +195,12 @@ export function footerState(current: Decision, delivery: State["delivery"], prun
 				delivery.key === current.key &&
 				delivery.persona === current.persona &&
 				delivery.turns === current.turnsSpec &&
+				delivery.sections === current.sectionsSpec &&
 				delivery.cotprompt === current.cotprompt &&
 				((current.persona !== false && !delivery.delivered) ||
 					(current.cotprompt && !delivery.prompted) ||
-					(current.turnsSpec !== false && !delivery.injected)),
+					(current.turnsSpec !== false && !delivery.injected) ||
+					(current.sectionsSpec !== false && !delivery.sectionsDelivered)),
 		);
 	if (on.length === 0) return lost ? "Leviathan !" : "Leviathan";
 	return `Leviathan ${on.map((slot) => GLYPHS[slot]).join("")}${lost ? "!" : ""}`;
@@ -210,6 +222,7 @@ export function noteDelivery(
 	prompted: boolean,
 	injected: boolean,
 	scrubbed: boolean,
+	sectionsDelivered = false,
 ) {
 	const before = s.delivery;
 	s.delivery = {
@@ -217,11 +230,13 @@ export function noteDelivery(
 		persona: current.persona,
 		turns: current.turnsSpec,
 		scrub: current.scrubSpec,
+		sections: current.sectionsSpec,
 		cotprompt: current.cotprompt,
 		delivered,
 		prompted,
 		injected,
 		scrubbed,
+		sectionsDelivered,
 	};
 	if (
 		before &&
@@ -229,11 +244,13 @@ export function noteDelivery(
 		before.persona === s.delivery.persona &&
 		before.turns === s.delivery.turns &&
 		before.scrub === s.delivery.scrub &&
+		before.sections === s.delivery.sections &&
 		before.cotprompt === s.delivery.cotprompt &&
 		before.delivered === s.delivery.delivered &&
 		before.prompted === s.delivery.prompted &&
 		before.injected === s.delivery.injected &&
-		before.scrubbed === s.delivery.scrubbed
+		before.scrubbed === s.delivery.scrubbed &&
+		before.sectionsDelivered === s.delivery.sectionsDelivered
 	) {
 		return;
 	}

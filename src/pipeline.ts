@@ -4,6 +4,7 @@ import { buildDecision, syncForced } from "./decision.ts";
 import { forgeHistory } from "./forge.js";
 import { canHoist, hoistSections, splitHoistPrefix } from "./hoist.js";
 import { scrubMessages, scrubText } from "./scrub.js";
+import { applySections } from "./sections.js";
 import {
 	forgetDelivery,
 	hasModel,
@@ -14,7 +15,7 @@ import {
 	type State,
 	type TurnSpec,
 } from "./state.ts";
-import { applySystemPrompt, cotPromptText, headText, leadingSystem, stripStockPreamble } from "./system-prompt.ts";
+import { applySystemPrompt, cotPromptText, headText, leadingSystem } from "./system-prompt.ts";
 import { calledTools, missingTurnTool, readActiveTools, unusableTool } from "./tools.ts";
 import { transcribeHistory } from "./transcribe.js";
 import { toMessages } from "./turns.js";
@@ -202,6 +203,7 @@ function finishScrub(
 	delivered: boolean,
 	prompted: boolean,
 	injected: boolean,
+	sectionsDelivered: boolean,
 	alignedWithInput?: (candidate: any[] | undefined) => boolean,
 ) {
 	let out: any[] | undefined = base;
@@ -213,8 +215,14 @@ function finishScrub(
 			scrubbed = true;
 		}
 	}
-	if (current.persona !== false || current.cotprompt || current.turnsSpec !== false || current.scrubSpec !== false) {
-		noteDelivery(s, ctx, current, delivered, prompted, injected, scrubbed);
+	if (
+		current.persona !== false ||
+		current.cotprompt ||
+		current.turnsSpec !== false ||
+		current.scrubSpec !== false ||
+		current.sectionsSpec !== false
+	) {
+		noteDelivery(s, ctx, current, delivered, prompted, injected, scrubbed, sectionsDelivered);
 	} else {
 		forgetDelivery(s);
 	}
@@ -236,6 +244,9 @@ export function handleContextWithSystem(s: State, event: any, ctx: any) {
 			report(s, ctx, `${basename(current.persona as string)} is not delivered (another extension replaced the system prompt)`, "warning");
 		} else if (current.cotprompt) {
 			report(s, ctx, "cotprompt is not delivered (another extension replaced the system prompt)", "warning");
+		}
+		if (current.sections) {
+			report(s, ctx, `${basename(current.sectionsPath ?? "")} is not delivered (another extension replaced the system prompt)`, "warning");
 		}
 	}
 
@@ -302,13 +313,15 @@ export function handleContextWithSystem(s: State, event: any, ctx: any) {
 	const promptCanLead = !forced && (Boolean(current.text) || block !== "");
 	const turnsCanLead = !forced && Boolean(current.turns) && missingTurnTool(s, current, activeTools) === null;
 	const hoistCanLead = !forced && current.hoist !== false;
+	const sectionsCanLead = !forced && Boolean(current.sections && current.sections.rules.length > 0);
 	let laid = rewritten;
-	if (promptCanLead || turnsCanLead || hoistCanLead) {
+	if (promptCanLead || turnsCanLead || hoistCanLead || sectionsCanLead) {
 		const head = leadingSystem(laid);
 		const usable =
 			(promptCanLead && head >= 0 && headText(laid[head].content) !== undefined) ||
 			turnsCanLead ||
-			(hoistCanLead && canHoist(laid, head));
+			(hoistCanLead && canHoist(laid, head)) ||
+			(sectionsCanLead && head >= 0);
 		if (usable && (head > 0 || (heldBlock && leadingSystem(messages) > 0))) {
 			laid = laid.slice();
 			if (head > 0) {
@@ -319,8 +332,21 @@ export function handleContextWithSystem(s: State, event: any, ctx: any) {
 	}
 
 	const marked = current.beat ? beatHistory(laid) : laid;
-	let next = stripStockPreamble(marked, Boolean(current.text) && !forced);
-	if (next === undefined && (marked !== work || withheld)) next = marked;
+	let next: any[] | undefined = marked !== work || withheld ? marked : undefined;
+
+	let sectionsDelivered = false;
+	if (current.sections && !forced) {
+		const patched = applySections(next ?? marked, current.sections, current.scrub, {
+			checkHoisted: current.hoist !== false,
+			extraHoistPrefix: heldHoistPrefix,
+			cotBlock: current.text ? "" : block,
+		});
+		if (patched.messages) next = patched.messages;
+		sectionsDelivered = patched.delivered;
+		if (!patched.delivered) {
+			report(s, ctx, `${basename(current.sectionsPath ?? "")} is not delivered (the transcript carries no system message)`, "warning");
+		}
+	}
 
 	const sys = applySystemPrompt(s, ctx, current, block, marked, work, next, forced);
 	next = sys.next;
@@ -335,9 +361,15 @@ export function handleContextWithSystem(s: State, event: any, ctx: any) {
 		? (text: string, hostRole: string) =>
 				hostRole === "custom" || scrubSpec.scope === "system" ? scrubText(text, scrubSpec) : text
 		: undefined;
+	const hoistMatchRewrite = scrubSpec ? (text: string) => scrubText(text, scrubSpec) : undefined;
 	const layout = (list: any[]) =>
 		current.hoist !== false && !forced
-			? hoistSections(list, { at: fabricatedAt, skip: current.hoist === "after" ? fabricatedSkip : 0, rewrite: hoistRewrite }) ?? list
+			? hoistSections(list, {
+					at: fabricatedAt,
+					skip: current.hoist === "after" ? fabricatedSkip : 0,
+					rewrite: hoistRewrite,
+					matchRewrite: hoistMatchRewrite,
+				}) ?? list
 			: list;
 
 	let injected = false;
@@ -345,8 +377,8 @@ export function handleContextWithSystem(s: State, event: any, ctx: any) {
 		if (heldBlock) {
 			if (next === undefined && heldShape) {
 				const hoisted = layout(messages);
-				if (current.scrub) return finishScrub(s, ctx, current, hoisted, messages, delivered, prompted, true);
-				noteDelivery(s, ctx, current, delivered && !forced, prompted && !forced, true, false);
+				if (current.scrub) return finishScrub(s, ctx, current, hoisted, messages, delivered, prompted, true, sectionsDelivered && !forced);
+				noteDelivery(s, ctx, current, delivered && !forced, prompted && !forced, true, false, sectionsDelivered && !forced);
 				return hoisted === messages ? undefined : { messages: hoisted };
 			}
 			const out = (next ?? marked).slice();
@@ -354,7 +386,23 @@ export function handleContextWithSystem(s: State, event: any, ctx: any) {
 			const insertPos = reinsertAt < 0 ? out.length : reinsertAt;
 			out.splice(insertPos, 0, ...heldBlock);
 			const hoistSpec = { at: insertPos, skip: current.hoist === "after" ? heldBlock.length : 0 };
-			if (heldHoistPrefix && (!current.hoist || forced || !canHoist(out, 0, hoistSpec))) {
+			const headHasAllHeld = (() => {
+				if (!heldHoistPrefix || !current.hoist || forced || !canHoist(out, 0, hoistSpec)) return false;
+				const headSections = out[0]?.sections;
+				if (!headSections || typeof headSections !== "object") return false;
+				const available = new Set<string>();
+				for (const value of Object.values(headSections)) {
+					if (typeof value !== "string") continue;
+					available.add(value);
+					if (scrubSpec) available.add(scrubText(value, scrubSpec));
+				}
+				for (let i = 1; i < heldHoistPrefix.length - 1; i++) {
+					const text = heldHoistPrefix[i]?.text;
+					if (typeof text === "string" && !available.has(text)) return false;
+				}
+				return true;
+			})();
+			if (heldHoistPrefix && !headHasAllHeld) {
 				out[insertPos] = { ...heldBlock[0], content: [...heldHoistPrefix, ...heldBlock[0].content] };
 			}
 			next = out;
@@ -372,5 +420,16 @@ export function handleContextWithSystem(s: State, event: any, ctx: any) {
 
 	const base = next ?? (withheld ? marked : messages);
 	const hoistedLayout = layout(base);
-	return finishScrub(s, ctx, current, hoistedLayout, messages, delivered && !forced, prompted && !forced, injected, alignedWithInput);
+	return finishScrub(
+		s,
+		ctx,
+		current,
+		hoistedLayout,
+		messages,
+		delivered && !forced,
+		prompted && !forced,
+		injected,
+		sectionsDelivered && !forced,
+		alignedWithInput,
+	);
 }

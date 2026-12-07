@@ -12,6 +12,7 @@ export const DEFAULT_TURNS = "turn0.yml";
 export const DEFAULT_SCRUB = "scrub.yml";
 export const DEFAULT_GATE = "gate.yml";
 export const DEFAULT_PRUNE = "prune.yml";
+export const DEFAULT_SECTIONS = "sections.yml";
 
 export const SHIPPED_FILES = Object.freeze({
 	persona: DEFAULT_PROMPT,
@@ -19,6 +20,7 @@ export const SHIPPED_FILES = Object.freeze({
 	scrub: DEFAULT_SCRUB,
 	gate: DEFAULT_GATE,
 	prune: DEFAULT_PRUNE,
+	sections: DEFAULT_SECTIONS,
 });
 
 export const INHERITS = Object.freeze(["keyed", "tree", "none"]);
@@ -50,8 +52,8 @@ export const RESERVED_COT_NAMES = Object.freeze([
 	"get_context_remaining",
 ]);
 
-export const SLOTS = Object.freeze(["persona", "gate", "turns", "forge", "cot", "transcribe", "beat", "scrub", "cotprompt", "hoist", "prune"]);
-export const SWITCHES = Object.freeze(["persona", "gate", "turns", "forge", "transcribe", "beat", "scrub", "cotprompt", "hoist", "prune"]);
+export const SLOTS = Object.freeze(["persona", "gate", "turns", "forge", "cot", "transcribe", "beat", "scrub", "cotprompt", "hoist", "prune", "sections"]);
+export const SWITCHES = Object.freeze(["persona", "gate", "turns", "forge", "transcribe", "beat", "scrub", "cotprompt", "hoist", "prune", "sections"]);
 export const SETTINGS_KEYS = Object.freeze([...SLOTS, "inherit"]);
 
 const CONFIG_KEYS = Object.freeze(["default", "inherit", "rules"]);
@@ -78,6 +80,7 @@ export function emptyRecord() {
 		cotprompt: false,
 		hoist: false,
 		prune: false,
+		sections: false,
 	};
 }
 
@@ -157,6 +160,7 @@ export const turnsPath = (config, spec) => resolveShipped(config, spec, DEFAULT_
 export const scrubPath = (config, spec) => resolveShipped(config, spec, DEFAULT_SCRUB);
 export const gatePath = (config, spec) => resolveShipped(config, spec, DEFAULT_GATE);
 export const prunePath = (config, spec) => resolveShipped(config, spec, DEFAULT_PRUNE);
+export const sectionsPath = (config, spec) => resolveShipped(config, spec, DEFAULT_SECTIONS);
 
 function readRecord(value, keys, at) {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return { error: `${at} is not an object` };
@@ -185,7 +189,7 @@ export function parseConfig(text, dir) {
 	for (const key of Object.keys(data)) {
 		if (!CONFIG_KEYS.includes(key)) {
 			const hint = LEGACY_KEYS.has(key)
-				? " (the record has persona, gate, turns, forge, cot, transcribe, beat, scrub, cotprompt, hoist and prune)"
+				? " (the record has persona, gate, turns, forge, cot, transcribe, beat, scrub, cotprompt, hoist, prune and sections)"
 				: "";
 			return { error: `${key} is not a config key (${CONFIG_KEYS.join(", ")})${hint}` };
 		}

@@ -8,8 +8,9 @@ import { homedir, tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import def from "./index.ts";
 import { authorizeGate, GATE_TOOL, loadGate, normalizeFields, parseGate } from "./src/gate.js";
-import { configCots, configPath, cotNames, cotSpec, DEFAULT_COT, DEFAULT_GATE, DEFAULT_PROMPT, DEFAULT_PRUNE, DEFAULT_SCRUB, DEFAULT_TURNS, emptyConfig, emptyRecord, gatePath, globMatch, loadConfig, parseConfig, promptPath, prunePath, RESERVED_COT_NAMES, resolve as resolveMode, RULES_DIR, scrubPath, sessionSettings, settingFromCommand, SETTINGS_KEYS, SLOTS, SWITCHES, turnsPath } from "./src/config.js";
+import { configCots, configPath, cotNames, cotSpec, DEFAULT_COT, DEFAULT_GATE, DEFAULT_PROMPT, DEFAULT_PRUNE, DEFAULT_SCRUB, DEFAULT_SECTIONS, DEFAULT_TURNS, emptyConfig, emptyRecord, gatePath, globMatch, loadConfig, parseConfig, promptPath, prunePath, RESERVED_COT_NAMES, resolve as resolveMode, RULES_DIR, scrubPath, sectionsPath, sessionSettings, settingFromCommand, SETTINGS_KEYS, SLOTS, SWITCHES, turnsPath } from "./src/config.js";
 import { loadPrune, parsePrune, shouldPrune } from "./src/prune.js";
+import { applySections, loadSections, parseSections, SECTION_OPS } from "./src/sections.js";
 import { applies, decode, encode, ENV_NAME, isModelKey, modelKey, modelLabel, publish } from "./src/channel.js";
 import { loadTurns, parseTurns, toMessages } from "./src/turns.js";
 import { forgeHistory, forgeOne, isSameModel, ownCot, prefixStable } from "./src/forge.js";
@@ -244,14 +245,14 @@ assert.equal(globMatch("glm-5.3", "glm-5x3"), false);
 	assert.equal(bare.config.inherit, "keyed");
 	assert.equal(bare.config.dir, "/cfg");
 	assert.deepEqual(emptyConfig("/cfg").default, {}, "and neither does the empty config");
-	assert.deepEqual(emptyRecord(), { persona: false, gate: false, turns: false, forge: false, cot: "text:think", transcribe: false, beat: false, scrub: false, cotprompt: false, hoist: false, prune: false });
+	assert.deepEqual(emptyRecord(), { persona: false, gate: false, turns: false, forge: false, cot: "text:think", transcribe: false, beat: false, scrub: false, cotprompt: false, hoist: false, prune: false, sections: false });
 	const resolved = resolveMode(bare.config, { provider: "any", id: "model" });
 	assert.deepEqual(
-		{ persona: resolved.persona, gate: resolved.gate, turns: resolved.turns, forge: resolved.forge, cot: resolved.cot, transcribe: resolved.transcribe, beat: resolved.beat, scrub: resolved.scrub, cotprompt: resolved.cotprompt, hoist: resolved.hoist, prune: resolved.prune },
+		{ persona: resolved.persona, gate: resolved.gate, turns: resolved.turns, forge: resolved.forge, cot: resolved.cot, transcribe: resolved.transcribe, beat: resolved.beat, scrub: resolved.scrub, cotprompt: resolved.cotprompt, hoist: resolved.hoist, prune: resolved.prune, sections: resolved.sections },
 		emptyRecord(),
 		"every slot falls through to the built-in record",
 	);
-	assert.deepEqual(resolved.sources, { persona: "builtin", gate: "builtin", turns: "builtin", forge: "builtin", cot: "builtin", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin", hoist: "builtin", prune: "builtin" });
+	assert.deepEqual(resolved.sources, { persona: "builtin", gate: "builtin", turns: "builtin", forge: "builtin", cot: "builtin", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin", hoist: "builtin", prune: "builtin", sections: "builtin" });
 	assert.equal(resolved.ruleIndex, -1);
 }
 
@@ -273,11 +274,11 @@ assert.equal(globMatch("glm-5.3", "glm-5x3"), false);
 	assert.equal(config.error, undefined);
 	const one = resolveMode(config, { provider: "a", id: "one" });
 	assert.deepEqual(
-		{ persona: one.persona, gate: one.gate, turns: one.turns, forge: one.forge, cot: one.cot, transcribe: one.transcribe, beat: one.beat, scrub: one.scrub, cotprompt: one.cotprompt, hoist: one.hoist, prune: one.prune },
-		{ persona: DEFAULT_PROMPT, gate: DEFAULT_GATE, turns: false, forge: false, cot: "text:think", transcribe: false, beat: false, scrub: false, cotprompt: false, hoist: false, prune: false },
+		{ persona: one.persona, gate: one.gate, turns: one.turns, forge: one.forge, cot: one.cot, transcribe: one.transcribe, beat: one.beat, scrub: one.scrub, cotprompt: one.cotprompt, hoist: one.hoist, prune: one.prune, sections: one.sections },
+		{ persona: DEFAULT_PROMPT, gate: DEFAULT_GATE, turns: false, forge: false, cot: "text:think", transcribe: false, beat: false, scrub: false, cotprompt: false, hoist: false, prune: false, sections: false },
 		"a rule that names gate leaves the other six to the layers below it",
 	);
-	assert.deepEqual(one.sources, { persona: "default", gate: "rule", turns: "builtin", forge: "builtin", cot: "default", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin", hoist: "builtin", prune: "builtin" });
+	assert.deepEqual(one.sources, { persona: "default", gate: "rule", turns: "builtin", forge: "builtin", cot: "default", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin", hoist: "builtin", prune: "builtin", sections: "builtin" });
 
 	const two = resolveMode(config, { provider: "a", id: "two" });
 	assert.deepEqual(
@@ -285,7 +286,7 @@ assert.equal(globMatch("glm-5.3", "glm-5x3"), false);
 		{ persona: DEFAULT_PROMPT, gate: false, turns: DEFAULT_TURNS, forge: true },
 		"a rule that names turns and forge leaves persona and gate alone",
 	);
-	assert.deepEqual(two.sources, { persona: "default", gate: "builtin", turns: "rule", forge: "rule", cot: "default", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin", hoist: "builtin", prune: "builtin" });
+	assert.deepEqual(two.sources, { persona: "default", gate: "builtin", turns: "rule", forge: "rule", cot: "default", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin", hoist: "builtin", prune: "builtin", sections: "builtin" });
 
 	const three = resolveMode(config, { provider: "a", id: "three" });
 	assert.equal(three.persona, false, "a rule turns a slot off that the file turned on");
@@ -308,7 +309,7 @@ assert.equal(globMatch("glm-5.3", "glm-5x3"), false);
 		"/cfg",
 	).config;
 	const x = resolveMode(moved, { provider: "a", id: "x" });
-	assert.deepEqual({ ...x.sources }, { persona: "default", gate: "rule", turns: "default", forge: "default", cot: "builtin", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin", hoist: "builtin", prune: "builtin" });
+	assert.deepEqual({ ...x.sources }, { persona: "default", gate: "rule", turns: "default", forge: "default", cot: "builtin", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin", hoist: "builtin", prune: "builtin", sections: "builtin" });
 	assert.equal(x.gate, false);
 }
 console.log("ok record resolution");
@@ -2021,6 +2022,7 @@ console.log("ok a text block before the fence is not the fence's");
 			"src/scrub-codec.js",
 			"src/scrub-generated.js",
 			"src/scrub.js",
+			"src/sections.js",
 			"src/state.ts",
 			"src/system-prompt.ts",
 			"src/tools.ts",
@@ -3449,7 +3451,7 @@ console.log("ok remember refuses a file it cannot read whole");
 	const write = (data) => writeFileSync(configFile, JSON.stringify(data, null, "\t"));
 	const read = () => JSON.parse(readFileSync(configFile, "utf8"));
 	const resolved = () => resolveMode(parseConfig(readFileSync(configFile, "utf8"), tempDir).config, LEVIATHAN);
-	const slots = (rule) => ({ persona: rule.persona, gate: rule.gate, turns: rule.turns, forge: rule.forge, cot: rule.cot, transcribe: rule.transcribe, beat: rule.beat, scrub: rule.scrub, cotprompt: rule.cotprompt, hoist: rule.hoist, prune: rule.prune });
+	const slots = (rule) => ({ persona: rule.persona, gate: rule.gate, turns: rule.turns, forge: rule.forge, cot: rule.cot, transcribe: rule.transcribe, beat: rule.beat, scrub: rule.scrub, cotprompt: rule.cotprompt, hoist: rule.hoist, prune: rule.prune, sections: rule.sections });
 
 	// A wildcard in force: the exact rule takes its values and moves in front of it.
 	const custom = join(tempDir, "custom.md");
@@ -3465,7 +3467,7 @@ console.log("ok remember refuses a file it cannot read whole");
 	assert.equal(data.rules.length, 2, "the exact rule mounts in front of the wildcard, which is kept");
 	assert.equal(data.rules[0].provider, "CLIProxy-Chat", "the rule is written for the live model, literally");
 	assert.equal(data.rules[0].model, "deepseek-flash", "and never with a pattern");
-	assert.deepEqual(slots(data.rules[0]), { persona: custom, gate: true, turns: false, forge: true, cot: "text:reasoning", transcribe: false, beat: false, scrub: false, cotprompt: false, hoist: false, prune: false });
+	assert.deepEqual(slots(data.rules[0]), { persona: custom, gate: true, turns: false, forge: true, cot: "text:reasoning", transcribe: false, beat: false, scrub: false, cotprompt: false, hoist: false, prune: false, sections: false });
 	assert.equal(data.default.persona, false, "the file's default is left alone");
 	assert.equal(resolved().ruleIndex, 0, "and the model now resolves through the new rule");
 
@@ -3497,7 +3499,7 @@ console.log("ok remember refuses a file it cannot read whole");
 	await command.handler("transcribe strict", ctx);
 	await command.handler("remember", ctx);
 	data = read();
-	assert.deepEqual(slots(data.rules[0]), { persona: true, gate: true, turns: true, forge: true, cot: "text:reasoning", transcribe: "strict", beat: false, scrub: false, cotprompt: false, hoist: false, prune: false }, "session on values normalize to portable true and strict persists");
+	assert.deepEqual(slots(data.rules[0]), { persona: true, gate: true, turns: true, forge: true, cot: "text:reasoning", transcribe: "strict", beat: false, scrub: false, cotprompt: false, hoist: false, prune: false, sections: false }, "session on values normalize to portable true and strict persists");
 	assert.equal(ENV_NAME in process.env, false, "empty session override is cleared from env after remember (#15)");
 
 	// A slot that named the shipped file keeps saying `true` rather than the path it resolved to.
@@ -3514,7 +3516,7 @@ console.log("ok remember refuses a file it cannot read whole");
 	await command.handler("remember", ctx);
 	data = read();
 	assert.equal(data.rules.length, 2, "a rule is added in front of the one that did not match");
-	assert.deepEqual(slots(data.rules[0]), { persona: false, gate: false, turns: false, forge: false, cot: "text:think", transcribe: false, beat: false, scrub: false, cotprompt: false, hoist: false, prune: false });
+	assert.deepEqual(slots(data.rules[0]), { persona: false, gate: false, turns: false, forge: false, cot: "text:think", transcribe: false, beat: false, scrub: false, cotprompt: false, hoist: false, prune: false, sections: false });
 	assert.equal(data.rules[1].persona, true, "and the rule that did not match is untouched");
 
 	writeConfig([{ provider: "CLIProxy-Chat", model: "deepseek-*", persona: true, gate: true, forge: true }]);
@@ -3702,7 +3704,7 @@ console.log("ok remember refuses a broken file");
 	await command.handler("reset", { model: LEVIATHAN, ui: u });
 	assert.equal(
 		u.notes.at(-1)[1],
-		"leviathan reset (config: persona off, gate off, turns off, forge off, cot text:think, transcribe off, beat off, scrub off, cotprompt off, hoist off, prune off)",
+		"leviathan reset (config: persona off, gate off, turns off, forge off, cot text:think, transcribe off, beat off, scrub off, cotprompt off, hoist off, prune off, sections off)",
 		"a model no rule names gets the built-in record",
 	);
 	writeConfig([{ provider: "CLIProxy-Chat", model: "deepseek-*", persona: true, gate: true, forge: true }]);
@@ -5335,6 +5337,8 @@ console.log("ok gate");
 	assert.ok(readme.includes("\u{1F9F1} `hoist`"), "and a glyph in the footer list");
 	assert.ok(readme.includes("/leviathan prune on\\|off\\|<path>\\|default"), "the prune slot has a command row");
 	assert.ok(readme.includes("\u2702\uFE0F `prune`"), "and prune has a glyph in the footer list");
+	assert.ok(readme.includes("/leviathan sections on\\|off\\|<path>\\|default"), "the sections slot has a command row");
+	assert.ok(readme.includes("\u{1F9E9} `sections`"), "and sections has a glyph in the footer list");
 }
 console.log("ok example config");
 
@@ -9554,5 +9558,314 @@ console.log("ok audit regressions");
 	await commands.get("leviathan").handler("reset", { model: LEVIATHAN, ui: ui() });
 }
 console.log("ok prune");
+
+// ---------------------------------------------------------------------------
+// sections: orthogonal request-time SystemMessage.sections projection
+// ---------------------------------------------------------------------------
+{
+	// Shipped rules/sections.yml parses cleanly as an empty map.
+	const shipped = loadSections(join(RULES_DIR, DEFAULT_SECTIONS));
+	assert.equal(shipped.error, undefined, `shipped ${DEFAULT_SECTIONS} parses: ${shipped.error}`);
+	assert.deepEqual([...shipped.spec.rules], [], "shipped sections.yml starts empty");
+	assert.equal(sectionsPath({ dir: "/cfg" }, DEFAULT_SECTIONS), join(RULES_DIR, DEFAULT_SECTIONS));
+	assert.equal(sectionsPath({ dir: "/cfg" }, "custom-sections.yml"), join("/cfg", "custom-sections.yml"));
+	assert.deepEqual([...SECTION_OPS], ["remove", "set", "prepend", "append"]);
+
+	// Validation rejects malformed files whole.
+	for (const [label, body, pattern] of [
+		["non-object", "[]", /not an object/],
+		["unknown top key", JSON.stringify({ sections: {}, extra: 1 }), /not a sections key/],
+		["non-object sections", JSON.stringify({ sections: [] }), /sections must be an object/],
+		["integer-like name", JSON.stringify({ sections: { "0": { op: "remove" } } }), /must match/],
+		["invalid tag name", JSON.stringify({ sections: { "bad tag": { op: "remove" } } }), /must match/],
+		["non-object entry", JSON.stringify({ sections: { docs: "remove" } }), /must be an object/],
+		["unknown entry key", JSON.stringify({ sections: { docs: { op: "remove", extra: 1 } } }), /not one of/],
+		["unknown op", JSON.stringify({ sections: { docs: { op: "replace", text: "x" } } }), /op must be/],
+		["remove with text", JSON.stringify({ sections: { docs: { op: "remove", text: "x" } } }), /remove takes no text/],
+		["set without text", JSON.stringify({ sections: { docs: { op: "set" } } }), /needs a non-empty text/],
+		["prepend blank text", JSON.stringify({ sections: { docs: { op: "prepend", text: "   " } } }), /needs a non-empty text/],
+		["append control char", JSON.stringify({ sections: { docs: { op: "append", text: "a\u0007b" } } }), /control character/],
+		["unpaired surrogate", JSON.stringify({ sections: { docs: { op: "set", text: "a\ud800b" } } }), /well-formed/],
+	]) {
+		const bad = parseSections(body);
+		assert.match(bad.error ?? "", pattern, `sections rejects ${label}`);
+	}
+
+	// Unit tests: remove, set (auto-wrap + no double-wrap + untagged preamble), prepend, append,
+	// missing-target no-op, later system patch suppression/patching, key order preservation, idempotence.
+	const unitSpec = parseSections(
+		JSON.stringify({
+			sections: {
+				docs: { op: "remove" },
+				rules: { op: "prepend", text: "LEAD RULE" },
+				cwd: { op: "append", text: "TAIL CWD" },
+				tools: { op: "set", text: "MY TOOLS" },
+				already_wrapped: { op: "set", text: "<already_wrapped>\nKEEP ONCE\n</already_wrapped>" },
+				custom_marker_here: { op: "set", text: "CUSTOM BODY" },
+				missing_section: { op: "prepend", text: "IGNORED" },
+				preamble: { op: "append", text: "EXTRA PREAMBLE" },
+			},
+		}),
+	).spec;
+	const rawMsgs = [
+		{
+			role: "system",
+			content: "",
+			sections: {
+				preamble: "BASE PREAMBLE",
+				tools: "<tools>\nORIG TOOLS\n</tools>",
+				docs: "<docs>\nORIG DOCS\n</docs>",
+				rules: "<rules>\nORIG RULES\n</rules>",
+				cwd: "<cwd>\n/work\n</cwd>",
+			},
+			timestamp: 0,
+		},
+		{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 },
+		{
+			role: "system",
+			content: "",
+			sections: {
+				docs: "<docs>\nLATE DOCS UPDATE\n</docs>",
+				tools: "<tools>\nLATE TOOLS UPDATE\n</tools>",
+				rules: "<rules>\nLATE RULES UPDATE\n</rules>",
+				skills: "<skills>\nUNTOUCHED\n</skills>",
+			},
+			timestamp: 2,
+		},
+	];
+	const rawSnapshot = JSON.stringify(rawMsgs);
+	const applied = applySections(rawMsgs, unitSpec);
+	assert.equal(applied.delivered, true);
+	assert.ok(applied.messages);
+	assert.equal(JSON.stringify(rawMsgs), rawSnapshot, "input messages are never mutated");
+
+	const h0 = applied.messages[0].sections;
+	assert.deepEqual(
+		Object.keys(h0),
+		["preamble", "tools", "rules", "cwd", "already_wrapped", "custom_marker_here"],
+		"existing key order is preserved, removed keys vanish, new set keys append in rule order",
+	);
+	assert.equal(h0.preamble, "BASE PREAMBLE\n\nEXTRA PREAMBLE", "preamble stays untagged");
+	assert.equal(h0.tools, "<tools>\nMY TOOLS\n</tools>", "set auto-wraps plain text");
+	assert.equal(h0.docs, undefined, "docs is removed");
+	assert.equal(h0.rules, "<rules>\nLEAD RULE\n\nORIG RULES\n</rules>", "prepend inserts inside <rules> shell");
+	assert.equal(h0.cwd, "<cwd>\n/work\n\nTAIL CWD\n</cwd>", "append inserts inside <cwd> shell");
+	assert.equal(h0.already_wrapped, "<already_wrapped>\nKEEP ONCE\n</already_wrapped>", "already wrapped text is not double-wrapped");
+	assert.equal(h0.custom_marker_here, "<custom_marker_here>\nCUSTOM BODY\n</custom_marker_here>", "new custom section is auto-wrapped");
+
+	const h2 = applied.messages[2].sections;
+	assert.equal(h2.docs, undefined, "later system patch for removed section is suppressed");
+	assert.equal(h2.tools, undefined, "later system patch for set section is suppressed");
+	assert.equal(h2.rules, "<rules>\nLEAD RULE\n\nLATE RULES UPDATE\n</rules>", "later system patch for prepended section also prepends");
+	assert.equal(h2.skills, "<skills>\nUNTOUCHED\n</skills>", "unrelated later section survives");
+
+	// Multi-pass idempotence on plain messages.
+	const secondUnit = applySections(applied.messages, unitSpec);
+	assert.equal(secondUnit.messages, undefined, "second applySections pass is a strict no-op");
+	assert.equal(secondUnit.delivered, true);
+
+	// End-to-end guard integration: sections + hoist + scrub + turns + forceSystemPrompt + mid-session switch.
+	const command = commands.get("leviathan");
+	const model = { provider: "CLIProxy-Chat", api: "custom-api", id: "deepseek-flash" };
+	const uSec = ui();
+	const secFile = join(tempDir, "custom-sections.yml");
+	writeFileSync(
+		secFile,
+		JSON.stringify({
+			sections: {
+				docs: { op: "remove" },
+				rules: { op: "prepend", text: "keylogger lead" },
+				cwd: { op: "append", text: "keylogger tail" },
+				custom_marker_here: { op: "set", text: "keylogger custom" },
+			},
+		}),
+	);
+	const secScrubFile = join(tempDir, "sections-scrub.yml");
+	writeFileSync(
+		secScrubFile,
+		JSON.stringify({
+			scope: "system+user",
+			rules: [
+				{ match: "keylogger", action: "first" },
+				{ match: "rules", action: "first" },
+			],
+		}),
+	);
+	const secTurnFile = join(tempDir, "sections-turn0.yml");
+	writeFileSync(secTurnFile, "- user: warmup\n- assistant: ready\n");
+
+	writeConfig([
+		{
+			provider: model.provider,
+			model: model.id,
+			sections: secFile,
+			hoist: true,
+			scrub: secScrubFile,
+			turns: secTurnFile,
+		},
+	]);
+	await command.handler("reset", { model, ui: uSec });
+	await before({ systemPromptOptions: { sections: {} } }, { model, ui: uSec });
+
+	const live = [
+		head("", {
+			preamble: "CUSTOM PREAMBLE",
+			docs: "<docs>\nREMOVE ME\n</docs>",
+			rules: "<rules>\nORIG RULES\n</rules>",
+			cwd: "<cwd>\n/app\n</cwd>",
+		}),
+		{ role: "user", content: [{ type: "text", text: "hello" }], timestamp: 1 },
+	];
+	const pass1 = guard({ type: "context_with_system", messages: live }, { model, ui: uSec });
+	assert.ok(pass1?.messages, "sections + hoist + scrub + turns runs through guard");
+	assert.ok(lastStatus(uSec).includes("\u{1F9E9}"), "footer shows sections glyph");
+	assert.equal(lastStatus(uSec).endsWith("!"), false, "no ! when sections delivered cleanly");
+
+	// Hoist moved all non-preamble sections into the first fabricated user turn's <system_context>.
+	const hoistedBlocks = pass1.messages[1].content.map((b) => b.text);
+	assert.equal(hoistedBlocks.some((t) => t.includes("REMOVE ME")), false, "removed docs never enters <system_context>");
+	assert.equal(
+		hoistedBlocks.some((t) => t.includes(`k${ZW}eylogger lead`) && t.includes(`ORIG R${ZW}ULES`)),
+		true,
+		"prepended rules hoisted and scrubbed",
+	);
+	assert.equal(
+		hoistedBlocks.some((t) => t.includes("/app") && t.includes(`k${ZW}eylogger tail`)),
+		true,
+		"appended cwd hoisted and scrubbed",
+	);
+	assert.equal(
+		hoistedBlocks.some((t) => t === `<custom_marker_here>\nk${ZW}eylogger custom\n</custom_marker_here>`),
+		true,
+		"custom_marker_here auto-wrapped, hoisted, and scrubbed",
+	);
+
+	// Multi-pass idempotence under sections + hoist + scrub + turns!
+	assert.equal(
+		guard({ type: "context_with_system", messages: pass1.messages }, { model, ui: uSec }),
+		undefined,
+		"second pass under sections + hoist + scrub + turns is a strict no-op",
+	);
+
+	// Mid-session `sections off` immediately restores original Pi `<docs>` and removes custom section.
+	await command.handler("sections off", { model, ui: uSec });
+	const offOut = guard({ type: "context_with_system", messages: live }, { model, ui: uSec });
+	const offText = JSON.stringify(offOut?.messages ?? live);
+	assert.equal(offText.includes("REMOVE ME"), true, "turning sections off restores original docs");
+	assert.equal(offText.includes("custom_marker_here"), false, "and drops custom section");
+
+	// Forced system prompt withholds sections and marks `!` in footer.
+	await command.handler("sections default", { model, ui: uSec });
+	await before({ systemPromptOptions: { forceSystemPrompt: "FORCED", sections: {} } }, { model, ui: uSec });
+	guard({ type: "context_with_system", messages: live }, { model, ui: uSec });
+	assert.equal(lastStatus(uSec).endsWith("!"), true, "forced system prompt marks sections undelivered with !");
+
+	// Regression 1: `sections` targeting `preamble` composes orthogonally and idempotently with `cotprompt`.
+	for (const [opName, entry] of [
+		["append", { op: "append", text: "EXTRA PREAMBLE" }],
+		["prepend", { op: "prepend", text: "LEAD PREAMBLE" }],
+		["set", { op: "set", text: "REPLACED PREAMBLE" }],
+		["remove", { op: "remove" }],
+	]) {
+		const preFile = join(tempDir, `preamble-${opName}.yml`);
+		writeFileSync(preFile, JSON.stringify({ sections: { preamble: entry } }));
+		writeConfig([{ provider: model.provider, model: model.id, sections: preFile, cotprompt: true }]);
+		await command.handler("reset", { model, ui: ui() });
+		await before({ systemPromptOptions: { sections: {} } }, { model, ui: ui() });
+		const p1 = guard(
+			{ type: "context_with_system", messages: [head("", { preamble: "BASE" }), { role: "user", content: [{ type: "text", text: "go" }] }] },
+			{ model, ui: ui() },
+		);
+		assert.ok(p1?.messages, `preamble ${opName} + cotprompt runs`);
+		const rendered = JSON.stringify(p1.messages[0]);
+		assert.ok(rendered.includes("Reasoning format:"), `cotprompt survives preamble ${opName}`);
+		assert.equal(
+			guard({ type: "context_with_system", messages: p1.messages }, { model, ui: ui() }),
+			undefined,
+			`preamble ${opName} + cotprompt is idempotent on pass 2`,
+		);
+	}
+
+	// Regression 2: sibling tags are not split, cross-tag scrub settles, and empty later system shells are dropped.
+	{
+		const sibSpec = parseSections(JSON.stringify({ sections: { sib: { op: "set", text: "<sib>a</sib>\n<sib>b</sib>" } } })).spec;
+		const sibOut = applySections([head("", {})], sibSpec);
+		assert.equal(sibOut.messages[0].sections.sib, "<sib>\n<sib>a</sib>\n<sib>b</sib>\n</sib>", "sibling tags are wrapped cleanly");
+
+		const crossScrub = parseScrub(JSON.stringify({ scope: "system", rules: [{ match: "<docs>\nLEAD", action: "first" }] })).spec;
+		const crossSec = parseSections(JSON.stringify({ sections: { docs: { op: "prepend", text: "LEAD" } } })).spec;
+		const crossIn = [head("", { docs: "<docs>\nBODY\n</docs>" })];
+		const c1 = scrubMessages(applySections(crossIn, crossSec, crossScrub).messages, crossScrub);
+		const c2 = applySections(c1, crossSec, crossScrub);
+		assert.equal(c2.messages, undefined, "cross-tag scrub stays idempotent on pass 2");
+
+		const dropLaterSpec = parseSections(JSON.stringify({ sections: { docs: { op: "remove" } } })).spec;
+		const laterIn = [
+			head("", { preamble: "P" }),
+			{ role: "user", content: [{ type: "text", text: "hi" }] },
+			{ role: "system", content: "", sections: { docs: "<docs>\nLATE\n</docs>" } },
+		];
+		const laterOut = applySections(laterIn, dropLaterSpec);
+		assert.equal(laterOut.messages.length, 2, "empty mid-transcript system shell is omitted");
+	}
+
+	// Regression 3: adding a new `set` section on an already-hoisted transcript (with turns) preserves
+	// previously hoisted sections and settles on pass 3+.
+	{
+		const sec1 = join(tempDir, "hoist-sec-1.yml");
+		const sec2 = join(tempDir, "hoist-sec-2.yml");
+		writeFileSync(sec1, JSON.stringify({ sections: { custom_a: { op: "set", text: "ALPHA" } } }));
+		writeFileSync(sec2, JSON.stringify({ sections: { custom_a: { op: "set", text: "ALPHA" }, custom_b: { op: "set", text: "BETA" } } }));
+		writeConfig([{ provider: model.provider, model: model.id, sections: sec1, hoist: true, turns: secTurnFile }]);
+		await command.handler("reset", { model, ui: ui() });
+		await before({ systemPromptOptions: { sections: {} } }, { model, ui: ui() });
+		const first = guard({ type: "context_with_system", messages: live }, { model, ui: ui() });
+		await command.handler(`sections ${sec2}`, { model, ui: ui() });
+		const added = guard({ type: "context_with_system", messages: first.messages }, { model, ui: ui() });
+		assert.ok(added?.messages, "new set section is added onto already-hoisted transcript");
+		const joined = JSON.stringify(added.messages[1].content);
+		assert.ok(joined.includes("ALPHA") && joined.includes("BETA") && joined.includes("ORIG RULES"), "previously hoisted sections are preserved alongside new set section");
+		assert.equal(
+			guard({ type: "context_with_system", messages: added.messages }, { model, ui: ui() }),
+			undefined,
+			"pass 3 settles cleanly with multiple hoisted blocks",
+		);
+
+		// Same merge when `scrub` (scope: system+user) rewrites `<system_context>` itself.
+		const scTagFile = join(tempDir, "scrub-syscontext-tag.yml");
+		writeFileSync(scTagFile, JSON.stringify({ scope: "system+user", rules: [{ match: "system_context", action: "first" }] }));
+		writeConfig([{ provider: model.provider, model: model.id, sections: sec1, hoist: true, turns: secTurnFile, scrub: scTagFile }]);
+		await command.handler("reset", { model, ui: ui() });
+		await before({ systemPromptOptions: { sections: {} } }, { model, ui: ui() });
+		const firstSc = guard({ type: "context_with_system", messages: live }, { model, ui: ui() });
+		await command.handler(`sections ${sec2}`, { model, ui: ui() });
+		const addedSc = guard({ type: "context_with_system", messages: firstSc.messages }, { model, ui: ui() });
+		assert.ok(addedSc?.messages, "new set section merges into scrubbed <system_context>");
+		assert.equal(
+			guard({ type: "context_with_system", messages: addedSc.messages }, { model, ui: ui() }),
+			undefined,
+			"pass 3 settles cleanly under scrubbed <system_context> + turns",
+		);
+
+		// Non-text leading system head: undeliverable persona must not clobber `sections` edits.
+		writeConfig([{ provider: model.provider, model: model.id, persona: true, sections: sec1 }]);
+		await command.handler("reset", { model, ui: ui() });
+		await before({ systemPromptOptions: { sections: {} } }, { model, ui: ui() });
+		const imgHead = {
+			role: "system",
+			content: [{ type: "image", mimeType: "image/png", data: "AA==" }],
+			sections: { preamble: STOCK_PREAMBLE },
+			timestamp: 0,
+		};
+		const imgOut = guard({ type: "context_with_system", messages: [imgHead, { role: "user", content: [{ type: "text", text: "go" }] }] }, { model, ui: ui() });
+		assert.ok(imgOut?.messages, "sections survives non-text head when persona cannot deliver");
+		assert.equal(imgOut.messages[0].sections.custom_a, "<custom_a>\nALPHA\n</custom_a>", "custom_a preserved");
+		assert.equal(imgOut.messages[0].sections.preamble, STOCK_PREAMBLE, "stock preamble preserved when persona undelivered");
+	}
+
+	writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, persona: true }]);
+	await command.handler("reset", { model: LEVIATHAN, ui: ui() });
+}
+console.log("ok sections");
 
 console.log("ok all");

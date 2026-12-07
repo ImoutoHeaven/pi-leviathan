@@ -10,7 +10,8 @@
 		"scrub": false,
 		"cotprompt": false,
 		"hoist": false,
-		"prune": false
+		"prune": false,
+		"sections": false
 	},
 	"inherit": "keyed",
 	"rules": [

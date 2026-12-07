@@ -1,6 +1,6 @@
 # pi-leviathan
 
-`pi-leviathan` configures eleven independent per-model slots in Pi:
+`pi-leviathan` configures twelve independent per-model slots in Pi:
 
 - `persona` prepends text to the system prompt
 - `gate` declares the `ask_authorize_gate` tool
@@ -13,6 +13,7 @@
 - `cotprompt` states the cot format in the system prompt
 - `hoist` moves the wrapped prompt sections out of the leading system message and into the first turn
 - `prune` withdraws matched non-managed tools from the active tool loadout
+- `sections` removes, sets, prepends, or appends named `SystemMessage.sections` entries at request time
 
 Each slot switches on or off independently. A model can run `forge` alone, or pair `persona` and `gate`
 while leaving `turns` off. Every switch defaults to `false`, so installing the extension without a
@@ -29,9 +30,9 @@ pi install /path/to/pi-leviathan
 ```
 
 `pi -e ./index.ts` loads the extension for a single run. `index.ts` loads modules from `src/` and
-resolves the shipped rule files (`prompt.md`, `turn0.yml`, `scrub.yml`, `gate.yml`, `prune.yml`) from `rules/`.
-If `yaml` is missing, `turns` is disabled and the shipped `scrub.yml`, `gate.yml` and `prune.yml` no longer parse
-(JSON `scrub`, `gate` and `prune` files still do); the remaining slots keep working.
+resolves the shipped rule files (`prompt.md`, `turn0.yml`, `scrub.yml`, `gate.yml`, `prune.yml`, `sections.yml`) from `rules/`.
+If `yaml` is missing, `turns` is disabled and the shipped `scrub.yml`, `gate.yml`, `prune.yml` and `sections.yml` no longer parse
+(JSON `scrub`, `gate`, `prune` and `sections` files still do); the remaining slots keep working.
 
 ## Configure
 
@@ -54,7 +55,8 @@ Start from `leviathan.example.json`:
 		"scrub": false,
 		"cotprompt": false,
 		"hoist": false,
-		"prune": false
+		"prune": false,
+		"sections": false
 	},
 	"inherit": "keyed",
 	"rules": [
@@ -114,6 +116,7 @@ the built-in record.
 | `cotprompt` | `false` or `true` | Writes a plain-text format instruction for the cot form `cot` resolves to. It follows the persona when one is delivered and otherwise follows Pi's own preamble sentence, ahead of every wrapped section. Adds no section, tag or marker |
 | `hoist` | `false`, `true`, `"before"`, or `"after"` | Moves the wrapped prompt sections out of the leading system message into the first turn, leaving the head with the kept section and its own text. With `turns` also on, `true` / `"before"` places the block on the first fabricated user turn ahead of `turns`, while `"after"` places it on the first real user or custom turn after `turns` |
 | `prune` | `false`, `true`, or a path | Withdraws matched non-managed tools from the active tool loadout (`setActiveTools`). `true` selects the shipped `prune.yml`; relative paths resolve against the config file's directory |
+| `sections` | `false`, `true`, or a path | Removes, sets, prepends, or appends named `SystemMessage.sections` entries before `hoist` and `scrub`. `true` selects the shipped `sections.yml`; relative paths resolve against the config file's directory |
 
 Each slot resolves independently down four layers and records which layer answered:
 
@@ -121,7 +124,7 @@ Each slot resolves independently down four layers and records which layer answer
 session  ->  the first matching rule  ->  the file's default  ->  the built-in record
 ```
 
-A rule that sets only `gate` leaves the other nine slots to `default` and the built-in record, and
+A rule that sets only `gate` leaves the other eleven slots to `default` and the built-in record, and
 changing `default.forge` leaves every other slot untouched.
 
 ### hoist
@@ -487,6 +490,38 @@ in their original declaration order (skipping any tool the host has since unload
 tools the user or host manually deactivated. A malformed file rejects whole, reports once, restores
 previously pruned tools, and marks `!` in the footer.
 
+### sections
+
+`sections` transforms `SystemMessage.sections` at request time before `hoist` and `scrub` run, without
+writing to the session transcript. A sections file is a YAML or JSON object carrying a `sections` map
+keyed by section name (`[A-Za-z_][A-Za-z0-9_.-]*`), where each entry specifies `op`:
+
+```yaml
+sections:
+  docs:
+    op: remove
+  rules:
+    op: prepend
+    text: "Always prefer minimal diffs."
+  custom_marker_here:
+    op: set
+    text: "Custom instructions."
+```
+
+- `remove`: removes the section from the leading `system` message and suppresses later `system`
+  patches for that section name.
+- `set`: adds or replaces the section. Non-`preamble` text is automatically wrapped as
+  `<name>\n...\n</name>` unless already wrapped in `<name>...</name>`; later `system` patches for
+  that section name are suppressed.
+- `prepend` / `append`: unwraps an existing `<name>...</name>` shell, inserts `text` inside the tags
+  (with forward alignment so repeated passes stay idempotent even under `scrub`), and re-wraps. When
+  the target section does not exist, `prepend` and `append` are quiet no-ops.
+
+Because `sections` runs ahead of `hoist` and `scrub`, added or edited sections automatically hoist into
+`<system_context>` when `hoist` is enabled and undergo `scrub` rewrites when `scrub` is enabled. When
+another extension replaces the prompt with `forceSystemPrompt`, `sections` is withheld and the footer
+marks `!`.
+
 ### inherit
 
 `inherit` sets what session overrides pass to child Pi processes: `keyed` (the same model only),
@@ -530,8 +565,9 @@ answer for every model in the process tree.
 | `/leviathan cotprompt on\|off\|default` | State the cot format in the system prompt, or leave it out |
 | `/leviathan hoist on\|off\|before\|after\|default` | Lay the request out with the wrapped sections in the first turn (`on`/`before` leads `turns`, `after` follows `turns`), or leave the whole prompt at the head |
 | `/leviathan prune on\|off\|<path>\|default` | Withdraw matched non-managed tools using `prune.yml`, a custom rule file, or leave the loadout unchanged |
+| `/leviathan sections on\|off\|<path>\|default` | Transform `SystemMessage.sections` using `sections.yml`, a custom rule file, or leave sections unchanged |
 | `/leviathan inherit keyed\|tree\|none` | Set child-process inheritance scope |
-| `/leviathan remember` | Prepend this model's complete eleven-slot record to `leviathan.json` and apply it |
+| `/leviathan remember` | Prepend this model's complete twelve-slot record to `leviathan.json` and apply it |
 | `/leviathan reset` | Clear session overrides and resolve from `leviathan.json` again |
 
 A path typed here may be wrapped in one pair of quotes, so `/leviathan persona "a b.md"` and
@@ -540,15 +576,15 @@ resolved: a relative one from the launch directory, an absolute one as written, 
 A quote that does not close, or that closes before the value ends, is a refused command and the slot
 keeps what it had. A path written in `leviathan.json` is literal, so a quote there is part of the name.
 
-`remember` writes all eleven slots, including `false` values, as one rule at the front of `rules`
+`remember` writes all twelve slots, including `false` values, as one rule at the front of `rules`
 ahead of any wildcards that would shadow it. Session `on` values for `persona`, `gate`, `turns`,
-`scrub` and `prune` are written as `true`, and relative file paths stay relative so the rule remains portable
+`scrub`, `prune` and `sections` are written as `true`, and relative file paths stay relative so the rule remains portable
 across machines. Running `remember` clears memorized session slot overrides and leaves the file byte
 identical on a repeat call.
 
 The status footer shows active switches in a fixed order: 🎭 `persona`, 🛡️ `gate`, 💬 `turns`,
-⚒️ `forge`, 📝 `transcribe`, 🕑 `beat`, 🪒 `scrub`, 📐 `cotprompt`, 🧱 `hoist`, ✂️ `prune`. `Leviathan 🎭🛡️💬⚒️📝🕑🪒📐🧱✂️`
-indicates all ten are active, `Leviathan ⚒️` indicates `forge` alone, and `Leviathan` indicates all
+⚒️ `forge`, 📝 `transcribe`, 🕑 `beat`, 🪒 `scrub`, 📐 `cotprompt`, 🧱 `hoist`, ✂️ `prune`, 🧩 `sections`. `Leviathan 🎭🛡️💬⚒️📝🕑🪒📐🧱✂️🧩`
+indicates all eleven are active, `Leviathan ⚒️` indicates `forge` alone, and `Leviathan` indicates all
 switches are off. A
 trailing `!` marks a slot that is on but did not do its work: a `persona` or `turns` file that was
 missing, invalid or never reached the request (a called tool blocked by the session allowlist, a
@@ -701,6 +737,7 @@ gate validates its own key sets, the code shape, the verdicts, the template slot
 - `src/prune.js`: `prune.yml` parser, validation, and last-match-wins tool pruning matcher.
 - `src/scrub.js`: rule-file parser, scanner, outbound rewrite, and frame inverse (`stripScrub`).
 - `src/scrub-align.js`: forward identity witnesses for `persona` and `cotprompt` under `scrub`.
+- `src/sections.js`: `sections.yml` parser, validation, and tag-aware `SystemMessage.sections` projection.
 - `src/state.ts`: extension state, process-answer mirror, override scoping, and status/delivery tracking.
 - `src/commands.ts`: `/leviathan` slash command and argument completions.
 - `src/decision.ts`: cross-slot decision builder and forced-prompt synchronization.
@@ -708,8 +745,8 @@ gate validates its own key sets, the code shape, the verdicts, the template slot
 - `src/tools.ts`: gate and cot tool registration, active tool synchronization, and turn preflight checks.
 - `src/actions.ts`: `reapply`, `configure`, `remember`, `reset`, and status panel formatting.
 - `src/pipeline.ts`: `context_with_system` request pipeline and held-turn orchestration.
-- `rules/`: pre-shipped default files (`prompt.md`, `turn0.yml`, `scrub.yml`, `gate.yml`, `prune.yml`) used when
-  `persona`, `turns`, `scrub`, `gate`, or `prune` is `true`.
+- `rules/`: pre-shipped default files (`prompt.md`, `turn0.yml`, `scrub.yml`, `gate.yml`, `prune.yml`, `sections.yml`) used when
+  `persona`, `turns`, `scrub`, `gate`, `prune`, or `sections` is `true`.
 
 ## Check
 

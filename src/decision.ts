@@ -14,11 +14,13 @@ import {
 	resolve,
 	RULES_DIR,
 	scrubPath,
+	sectionsPath,
 	turnsPath,
 } from "./config.js";
 import { loadGate } from "./gate.js";
 import { loadPrune } from "./prune.js";
 import { loadScrub, scrubText } from "./scrub.js";
+import { loadSections } from "./sections.js";
 import { report, resolveSessionOverride, type Decision, type State, type TurnSpec } from "./state.ts";
 import { loadTurns } from "./turns.js";
 import { cachedFile } from "./yaml-cache.js";
@@ -49,6 +51,7 @@ export function buildDecision(s: State, ctx: any): Decision {
 	const scrubSpec = typeof record.scrub === "string" ? scrubPath(config, record.scrub) : null;
 	const gateSpec = typeof record.gate === "string" ? gatePath(config, record.gate) : null;
 	const pruneSpec = typeof record.prune === "string" ? prunePath(config, record.prune) : null;
+	const sectionsSpec = typeof record.sections === "string" ? sectionsPath(config, record.sections) : null;
 	const text = personaSpec ? readPrompt(s, personaSpec, ctx) ?? null : null;
 
 	let turns: TurnSpec[] | null = null;
@@ -92,6 +95,16 @@ export function buildDecision(s: State, ctx: any): Decision {
 		} else prune = file.spec ?? null;
 	}
 
+	let sections: ReturnType<typeof loadSections>["spec"] | null = null;
+	let sectionsError: string | null = null;
+	if (sectionsSpec) {
+		const file = loadSections(sectionsSpec);
+		if (file.error) {
+			sectionsError = file.error;
+			report(s, ctx, file.error, "warning");
+		} else sections = file.spec ?? null;
+	}
+
 	const cotForm = cotSpec(record.cot) ?? { form: "text", name: "think" };
 	s.seenCotNames.add(cotForm.name);
 
@@ -110,6 +123,8 @@ export function buildDecision(s: State, ctx: any): Decision {
 		scrub,
 		pruneSpec: pruneSpec ?? false,
 		prune,
+		sectionsSpec: sectionsSpec ?? false,
+		sections,
 		cot: record.cot,
 		cotNames: [...new Set([...cotNames(configCots(config), record.cot), ...s.seenCotNames, ...s.cotTools])],
 		cotForm,
@@ -119,8 +134,10 @@ export function buildDecision(s: State, ctx: any): Decision {
 		scrubError,
 		gateError,
 		pruneError,
+		sectionsError,
 		turnsPath: turnsSpec,
 		promptPath: personaSpec,
+		sectionsPath: sectionsSpec,
 		sources: record.sources,
 		ruleIndex: record.ruleIndex,
 		inherit: scope,

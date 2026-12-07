@@ -116,7 +116,13 @@ export function hoistSections(messages, spec = {}) {
 		}
 		if (position === target) {
 			const existing = Array.isArray(message.content) ? message.content : [{ type: "text", text: contentText(message.content) }];
-			output.push({ ...message, content: [...block, ...existing] });
+			const matcher = spec.matchRewrite ?? (spec.rewrite ? (text) => spec.rewrite(text, message.role) : undefined);
+			const split = splitHoistPrefix(message, matcher ? { rewrite: matcher } : undefined);
+			if (split) {
+				output.push({ ...message, content: [...split.prefix.slice(0, -1), ...parts, split.prefix.at(-1), ...split.rest] });
+			} else {
+				output.push({ ...message, content: [...block, ...existing] });
+			}
 			continue;
 		}
 		output.push(message);

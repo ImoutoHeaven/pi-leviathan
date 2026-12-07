@@ -82,11 +82,15 @@ export function applySystemPrompt(
 				: `${label} is not delivered (the leading system message takes no text blocks)`,
 			"warning",
 		);
-		return { next: marked === work ? undefined : marked, delivered, prompted };
+		return { next: next ?? (marked === work ? undefined : marked), delivered, prompted };
 	}
 
+	const stripped = stripStockPreamble(next ?? marked, Boolean(current.text) && !forced);
+	if (stripped !== undefined) next = stripped;
+	const activeTarget = next === undefined ? marked[at] : next[at];
+
 	let content = existing;
-	let sections = target.sections;
+	let sections = activeTarget.sections;
 	if (current.text) {
 		const prefix = block ? `${current.text}\n\n${block}` : current.text;
 		if (personaAligned(prefix, existing, current.scrub)) {
@@ -113,11 +117,11 @@ export function applySystemPrompt(
 		prompted = true;
 	}
 
-	const resections = sections !== target.sections;
+	const resections = sections !== activeTarget.sections;
 	if (content !== existing || resections) {
 		next ??= marked.slice();
 		next[at] = {
-			...target,
+			...activeTarget,
 			...(content !== existing ? { content } : {}),
 			...(resections ? { sections } : {}),
 		};

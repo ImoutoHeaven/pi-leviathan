@@ -33,6 +33,7 @@ const SLOT_USAGE: Record<string, string> = Object.freeze({
 	scrub: "scrub on|off|<path>|default",
 	hoist: "hoist on|off|before|after|default",
 	prune: "prune on|off|<path>|default",
+	sections: "sections on|off|<path>|default",
 });
 
 const USAGE = [
