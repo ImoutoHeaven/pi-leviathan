@@ -4,6 +4,7 @@ import {
 	applyAction,
 	BJOIN,
 	CGJ,
+	CONTROL,
 	FRAME_CLOSE,
 	graphemes,
 	marksTouchWords,
@@ -29,8 +30,31 @@ import { cachedFile, parseJsonOrYaml } from "./yaml-cache.js";
 
 export { applyAction, BJOIN, CGJ, FRAME_CLOSE, SCRUB_ACTIONS, SCRUB_SCOPES, SHY, stripMarkers, stripWritten, ZW };
 
+const DOC_KEYS = Object.freeze(["scope", "rules", "field", "tools"]);
 const RULE_KEYS = Object.freeze(["match", "action", "text", "delimiters", "select", "steps"]);
 const FIELD_ACTIONS = Object.freeze(["zw", "first", "soft", "cgj"]);
+const SINGLE_SCHEMA_KEYS = Object.freeze([
+	"additionalItems",
+	"additionalProperties",
+	"contains",
+	"propertyNames",
+	"not",
+	"if",
+	"then",
+	"else",
+	"unevaluatedItems",
+	"unevaluatedProperties",
+	"contentSchema",
+]);
+const ARRAY_SCHEMA_KEYS = Object.freeze(["anyOf", "oneOf", "allOf", "prefixItems"]);
+const MAP_SCHEMA_KEYS = Object.freeze([
+	"properties",
+	"patternProperties",
+	"$defs",
+	"definitions",
+	"dependentSchemas",
+	"dependencies",
+]);
 
 function escapeRegExp(value) {
 	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -46,7 +70,12 @@ function nativeRegExp(pattern, flags) {
 	return regex;
 }
 
-function build(scope, rules) {
+function compileToolPattern(pattern) {
+	const body = pattern.split(/\*+/).map(escapeRegExp).join(".*");
+	return nativeRegExp(`^${body}$`, "i");
+}
+
+function build(scope, rules, tools = null) {
 	const sorted = [...rules].sort((a, b) => {
 		const length = b.match.length - a.match.length;
 		if (length !== 0) return length;
@@ -97,8 +126,11 @@ function build(scope, rules) {
 		.sort((a, b) => b.atom.length - a.atom.length)
 		.map((entry) => escapeRegExp(entry.atom))
 		.join("|") || "(?!)";
+	const toolMatchers = tools ? Object.freeze(tools.map(compileToolPattern)) : null;
 	return {
 		scope,
+		tools,
+		toolMatchers,
 		rules: sorted,
 		anyMatch,
 		scans,
@@ -292,13 +324,41 @@ function readRule(value, at, matches) {
 	return { rule };
 }
 
+function readTools(value) {
+	if (value === undefined) return { tools: null };
+	const list = typeof value === "string" ? [value] : Array.isArray(value) ? value : null;
+	if (!list || list.length === 0) {
+		return { error: "tools must be a non-empty pattern string or a non-empty array of pattern strings" };
+	}
+	const patterns = [];
+	const seen = new Set();
+	for (const entry of list) {
+		if (typeof entry !== "string" || entry.length === 0 || entry.trim() !== entry) {
+			return { error: "every tools pattern must be a non-empty string without leading or trailing whitespace" };
+		}
+		if (!entry.isWellFormed()) {
+			return { error: `tools pattern ${JSON.stringify(entry)} is not well-formed Unicode` };
+		}
+		if (CONTROL.test(entry) || /[\r\n\t]/.test(entry)) {
+			return { error: `tools pattern ${JSON.stringify(entry)} carries a control character` };
+		}
+		const key = entry.toLowerCase();
+		if (seen.has(key)) continue;
+		seen.add(key);
+		patterns.push(entry);
+	}
+	return { tools: Object.freeze(patterns) };
+}
+
 function readDocument(data, codes) {
 	if (!data || typeof data !== "object" || Array.isArray(data)) return { error: "not an object" };
 	for (const key of Object.keys(data)) {
-		if (!["scope", "rules", "field"].includes(key)) return { error: `${key} is not a scrub key (scope, rules, field)` };
+		if (!DOC_KEYS.includes(key)) return { error: `${key} is not a scrub key (${DOC_KEYS.join(", ")})` };
 	}
 	const scope = data.scope === undefined ? "system" : data.scope;
 	if (!SCRUB_SCOPES.includes(scope)) return { error: `scope must be ${SCRUB_SCOPES.join(", ")}` };
+	const toolsRead = readTools(data.tools);
+	if (toolsRead.error) return { error: toolsRead.error };
 	if (!Array.isArray(data.rules)) return { error: "rules must be an array" };
 	const rules = [];
 	for (const [index, value] of data.rules.entries()) {
@@ -312,7 +372,7 @@ function readDocument(data, codes) {
 			if (read.error) return { error: read.error };
 		}
 	}
-	const spec = build(scope, rules);
+	const spec = build(scope, rules, toolsRead.tools);
 	for (const rule of spec.rules) {
 		if (rule.action === "replace" && spec.anyMatch.test(rule.payload)) {
 			return { error: `replace text ${JSON.stringify(rule.payload)} contains a match from this file, so a second pass would rewrite it` };
@@ -363,6 +423,141 @@ export function loadScrub(path, codes = []) {
 	return hit.error ? { error: hit.error } : { spec: hit.value };
 }
 
+function isPlainObject(value) {
+	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function mapSchemaArray(list, transform) {
+	let out = null;
+	for (let i = 0; i < list.length; i++) {
+		const rewritten = transform(list[i]);
+		if (rewritten === list[i]) continue;
+		out ??= list.slice();
+		out[i] = rewritten;
+	}
+	return out ?? list;
+}
+
+function mapSchemaRecord(map, transform) {
+	let out = null;
+	for (const [key, value] of Object.entries(map)) {
+		if (!isPlainObject(value)) continue;
+		const rewritten = transform(value);
+		if (rewritten === value) continue;
+		out ??= { ...map };
+		out[key] = rewritten;
+	}
+	return out ?? map;
+}
+
+function rewriteSchemaFields(schema, spec, transform, target = null) {
+	let copy = target;
+	const assign = (key, value) => {
+		copy ??= { ...schema };
+		copy[key] = value;
+	};
+	if (typeof schema.description === "string") {
+		const rewritten = scrubText(schema.description, spec);
+		if (rewritten !== schema.description) assign("description", rewritten);
+	}
+	if (Array.isArray(schema.items)) {
+		const rewritten = mapSchemaArray(schema.items, transform);
+		if (rewritten !== schema.items) assign("items", rewritten);
+	} else if (isPlainObject(schema.items)) {
+		const rewritten = transform(schema.items);
+		if (rewritten !== schema.items) assign("items", rewritten);
+	}
+	for (const key of SINGLE_SCHEMA_KEYS) {
+		const value = schema[key];
+		if (!isPlainObject(value)) continue;
+		const rewritten = transform(value);
+		if (rewritten !== value) assign(key, rewritten);
+	}
+	for (const key of ARRAY_SCHEMA_KEYS) {
+		const value = schema[key];
+		if (!Array.isArray(value)) continue;
+		const rewritten = mapSchemaArray(value, transform);
+		if (rewritten !== value) assign(key, rewritten);
+	}
+	for (const key of MAP_SCHEMA_KEYS) {
+		const value = schema[key];
+		if (!isPlainObject(value)) continue;
+		const rewritten = mapSchemaRecord(value, transform);
+		if (rewritten !== value) assign(key, rewritten);
+	}
+	return copy ?? schema;
+}
+
+function scrubSchema(schema, spec, memo, active, cycle) {
+	if (cycle.hit || !isPlainObject(schema)) return schema;
+	if (memo.has(schema)) return memo.get(schema);
+	if (active.has(schema)) {
+		cycle.hit = true;
+		return schema;
+	}
+	active.add(schema);
+	let result;
+	try {
+		result = rewriteSchemaFields(schema, spec, (child) => scrubSchema(child, spec, memo, active, cycle));
+	} finally {
+		active.delete(schema);
+	}
+	if (!cycle.hit) memo.set(schema, result);
+	return result;
+}
+
+function schemaHasScrubChange(schema, spec, seen) {
+	if (!isPlainObject(schema) || seen.has(schema)) return false;
+	seen.add(schema);
+	if (typeof schema.description === "string" && scrubText(schema.description, spec) !== schema.description) return true;
+	let changed = false;
+	const probe = (child) => {
+		if (!changed && schemaHasScrubChange(child, spec, seen)) changed = true;
+		return child;
+	};
+	rewriteSchemaFields(schema, spec, probe);
+	return changed;
+}
+
+function cloneCyclicSchema(schema, spec, clones) {
+	if (!isPlainObject(schema)) return schema;
+	if (clones.has(schema)) return clones.get(schema);
+	const copy = { ...schema };
+	clones.set(schema, copy);
+	return rewriteSchemaFields(schema, spec, (child) => cloneCyclicSchema(child, spec, clones), copy);
+}
+
+function scrubParameters(parameters, spec) {
+	const cycle = { hit: false };
+	const result = scrubSchema(parameters, spec, new Map(), new Set(), cycle);
+	if (!cycle.hit) return result;
+	return schemaHasScrubChange(parameters, spec, new Set()) ? cloneCyclicSchema(parameters, spec, new Map()) : parameters;
+}
+
+function matchesTool(name, matchers) {
+	return typeof name === "string" && matchers.some((regex) => regex.test(name));
+}
+
+function scrubTool(tool, spec) {
+	if (!isPlainObject(tool) || !matchesTool(tool.name, spec.toolMatchers)) return tool;
+	let copy = null;
+	if (typeof tool.description === "string") {
+		const rewritten = scrubText(tool.description, spec);
+		if (rewritten !== tool.description) {
+			copy ??= { ...tool };
+			copy.description = rewritten;
+		}
+	}
+	if (isPlainObject(tool.parameters)) {
+		const rewritten = scrubParameters(tool.parameters, spec);
+		if (rewritten !== tool.parameters) {
+			copy ??= { ...tool };
+			copy.parameters = rewritten;
+		}
+	}
+	return copy ?? tool;
+}
+
 export function scrubMessages(messages, spec) {
 	if (!spec || !Array.isArray(messages) || messages.length === 0) return undefined;
 	let next;
@@ -385,6 +580,20 @@ export function scrubMessages(messages, spec) {
 			if (sections) {
 				copy ??= { ...message };
 				copy.sections = sections;
+			}
+		}
+
+		if (system && spec.toolMatchers && Array.isArray(message.toolsAdded)) {
+			let tools = null;
+			for (let at = 0; at < message.toolsAdded.length; at++) {
+				const rewritten = scrubTool(message.toolsAdded[at], spec);
+				if (rewritten === message.toolsAdded[at]) continue;
+				tools ??= message.toolsAdded.slice();
+				tools[at] = rewritten;
+			}
+			if (tools) {
+				copy ??= { ...message };
+				copy.toolsAdded = tools;
 			}
 		}
 

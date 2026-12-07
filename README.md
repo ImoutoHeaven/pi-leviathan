@@ -287,6 +287,14 @@ provider caches does not move when nothing else changed.
 - `system+user` adds user messages, which is where a fabricated turn lands. The shipped `scrub.yml`
   uses this scope.
 
+An optional top-level `tools` field opts tool descriptions in by tool name, using the same
+case-insensitive `*` glob syntax as `leviathan.json` (a single pattern string such as `"*"` or
+`"mcp__*"`, or a non-empty array of patterns such as `["ask_authorize_gate", "mcp__*"]`). When set,
+`scrub` rewrites only `description` strings on matching entries in `toolsAdded` across `system`
+messages (the top-level `tool.description` and `description` annotations inside `tool.parameters`
+schemas). Tool names, parameter keys, `enum`/`const`/`default`/`examples` values, and `toolsRemoved`
+are never touched. When `tools` is omitted, tool declarations stay untouched.
+
 Assistant messages, tool results and `thinking` blocks are never touched. A rewritten block loses the
 signature a cross-model replay depends on, and a rewritten assistant turn would put the marker in the
 model's own history on every later request.

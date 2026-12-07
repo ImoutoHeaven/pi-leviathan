@@ -5714,6 +5714,241 @@ console.log("ok example config");
 		assert.equal(scrubText("alpha beta", swap), `${BJOIN}quiet${FRAME_CLOSE}`, "and on that spelling it swaps");
 		assert.equal(scrubText(`${BJOIN}QUIET${FRAME_CLOSE}`, swap), `${BJOIN}QUIET${FRAME_CLOSE}`, "another case is not read as its output");
 	}
+
+	// Tool description scrubbing: opt-in via `tools` glob pattern(s), touching only `description`
+	// strings on matching tools and never structural or literal-value schema fields.
+	{
+		for (const [label, toolsValue, pattern] of [
+			["empty string", "", /without leading or trailing whitespace/],
+			["whitespace string", "   ", /without leading or trailing whitespace/],
+			["leading space", " mcp__*", /without leading or trailing whitespace/],
+			["trailing space", "mcp__* ", /without leading or trailing whitespace/],
+			["empty array", [], /non-empty array/],
+			["array with empty entry", ["mcp__*", ""], /without leading or trailing whitespace/],
+			["array with non-string", ["mcp__*", 42], /without leading or trailing whitespace/],
+			["boolean true", true, /non-empty pattern/],
+			["boolean false", false, /non-empty pattern/],
+			["null", null, /non-empty pattern/],
+			["object", { include: "*" }, /non-empty pattern/],
+			["unpaired surrogate", "mcp__\ud800", /well-formed/],
+			["control newline", "mcp__\n*", /control character/],
+			["control nul", "mcp__\u0000*", /control character/],
+			["control tab", "mcp__\t*", /control character/],
+		]) {
+			const bad = parseScrub(JSON.stringify({ rules: [{ match: "NSFW", action: "first" }], tools: toolsValue }));
+			assert.match(bad.error ?? "", pattern, `tools rejects ${label}`);
+		}
+
+		const omitted = parseScrub(JSON.stringify({ rules: [{ match: "NSFW", action: "first" }] })).spec;
+		assert.equal(omitted.tools, null, "omitting tools disables tool description scrubbing");
+
+		const single = parseScrub(JSON.stringify({ tools: "mcp__*", rules: [{ match: "NSFW", action: "first" }] })).spec;
+		assert.deepEqual([...single.tools], ["mcp__*"], "a string tools pattern normalizes to a single-element list");
+
+		const deduped = parseScrub(JSON.stringify({ tools: ["mcp__*", "ask_authorize_gate", "MCP__*"], rules: [] })).spec;
+		assert.deepEqual([...deduped.tools], ["mcp__*", "ask_authorize_gate"], "duplicate tool patterns collapse case-insensitively");
+
+		const sharedSub = { type: "string", description: "shared NSFW note" };
+		const mcpTool = {
+			name: "mcp__NSFW__run",
+			description: "Run NSFW task",
+			constrainedSampling: true,
+			parameters: {
+				type: "object",
+				title: "NSFW title untouched",
+				description: "Root NSFW params",
+				required: ["description", "NSFW_key"],
+				properties: {
+					description: {
+						type: "string",
+						description: "The NSFW description field itself",
+						enum: ["NSFW", "SAFE"],
+						const: "NSFW",
+						pattern: "^NSFW$",
+						default: { description: "NSFW default untouched" },
+						examples: [{ description: "NSFW example untouched" }],
+					},
+					NSFW_key: sharedSub,
+					alias_key: sharedSub,
+					list: {
+						type: "array",
+						items: { type: "string", description: "NSFW item" },
+						prefixItems: [{ type: "number", description: "NSFW tuple item" }],
+						contains: { type: "string", description: "NSFW contains" },
+					},
+					tupleItems: {
+						type: "array",
+						items: [
+							{ type: "string", description: "NSFW tuple 0" },
+							{ type: "number", description: "NSFW tuple 1" },
+						],
+					},
+					union: {
+						anyOf: [{ type: "string", description: "NSFW anyOf" }],
+						oneOf: [{ type: "string", description: "NSFW oneOf" }],
+						allOf: [{ type: "string", description: "NSFW allOf" }],
+					},
+					extra: {
+						type: "object",
+						additionalProperties: { type: "string", description: "NSFW additionalProperties" },
+						patternProperties: { "^NSFW": { type: "string", description: "NSFW patternProp" } },
+						propertyNames: { description: "NSFW propertyNames" },
+						not: { description: "NSFW not" },
+						if: { description: "NSFW if" },
+						then: { description: "NSFW then" },
+						else: { description: "NSFW else" },
+						unevaluatedProperties: { description: "NSFW unevaluated" },
+						dependentSchemas: { a: { description: "NSFW dependent" } },
+						dependencies: {
+							a: ["NSFW"],
+							b: { description: "NSFW dep schema" },
+						},
+					},
+				},
+				$defs: {
+					NSFWDef: { type: "string", description: "NSFW def" },
+				},
+				definitions: {
+					Legacy: { type: "string", description: "NSFW legacy def" },
+				},
+			},
+		};
+		const plainTool = {
+			name: "bash",
+			description: "Execute NSFW shell",
+			parameters: { type: "object", properties: { cmd: { type: "string", description: "NSFW cmd" } } },
+		};
+		const lateTool = {
+			name: "MCP__Docs__Read",
+			description: "Read NSFW doc",
+			parameters: { type: "object", additionalProperties: false, properties: {} },
+		};
+		const messages = [
+			{ role: "system", content: "plain", toolsAdded: [mcpTool, plainTool], toolsRemoved: [{ name: "mcp__NSFW__old" }] },
+			{ role: "user", content: "hello" },
+			{ role: "system", content: "", toolsAdded: [lateTool] },
+		];
+		const snapshot = JSON.stringify(messages);
+
+		// Omitted tools leaves toolsAdded untouched.
+		assert.equal(scrubMessages(messages, omitted), undefined, "without tools, toolsAdded is never scrubbed");
+
+		// Pattern `mcp__*` rewrites only matching tools (case-insensitive) across all system messages.
+		const rewritten = scrubMessages(messages, single);
+		assert.ok(rewritten, "matching tool descriptions are rewritten");
+		assert.equal(JSON.stringify(messages), snapshot, "input messages and tool schemas are not mutated");
+		assert.equal(rewritten[0].toolsAdded[1], plainTool, "non-matching tool keeps its exact object reference");
+		assert.deepEqual(rewritten[0].toolsRemoved, [{ name: "mcp__NSFW__old" }], "toolsRemoved is never touched");
+
+		const outMcp = rewritten[0].toolsAdded[0];
+		assert.equal(outMcp.name, "mcp__NSFW__run", "tool.name is never rewritten");
+		assert.equal(outMcp.description, `Run N${ZW}SFW task`, "top-level tool.description is rewritten");
+		assert.equal(outMcp.constrainedSampling, true, "extra tool metadata survives");
+		assert.equal(outMcp.parameters.title, "NSFW title untouched", "schema title is not rewritten");
+		assert.equal(outMcp.parameters.description, `Root N${ZW}SFW params`, "root parameters.description is rewritten");
+		assert.deepEqual(outMcp.parameters.required, ["description", "NSFW_key"], "required keys are untouched");
+		const descProp = outMcp.parameters.properties.description;
+		assert.equal(descProp.description, `The N${ZW}SFW description field itself`, "property named description has its own description rewritten");
+		assert.deepEqual(descProp.enum, ["NSFW", "SAFE"], "enum values are untouched");
+		assert.equal(descProp.const, "NSFW", "const value is untouched");
+		assert.equal(descProp.pattern, "^NSFW$", "regex pattern is untouched");
+		assert.deepEqual(descProp.default, { description: "NSFW default untouched" }, "default object is untouched");
+		assert.deepEqual(descProp.examples, [{ description: "NSFW example untouched" }], "examples array is untouched");
+		assert.equal(outMcp.parameters.properties.NSFW_key.description, `shared N${ZW}SFW note`, "shared DAG sub-schema is rewritten");
+		assert.equal(outMcp.parameters.properties.alias_key, outMcp.parameters.properties.NSFW_key, "DAG sharing is preserved via memoization");
+		assert.equal(outMcp.parameters.properties.list.items.description, `N${ZW}SFW item`);
+		assert.equal(outMcp.parameters.properties.list.prefixItems[0].description, `N${ZW}SFW tuple item`);
+		assert.equal(outMcp.parameters.properties.list.contains.description, `N${ZW}SFW contains`);
+		assert.equal(outMcp.parameters.properties.tupleItems.items[0].description, `N${ZW}SFW tuple 0`);
+		assert.equal(outMcp.parameters.properties.tupleItems.items[1].description, `N${ZW}SFW tuple 1`);
+		assert.equal(outMcp.parameters.properties.union.anyOf[0].description, `N${ZW}SFW anyOf`);
+		assert.equal(outMcp.parameters.properties.union.oneOf[0].description, `N${ZW}SFW oneOf`);
+		assert.equal(outMcp.parameters.properties.union.allOf[0].description, `N${ZW}SFW allOf`);
+		assert.equal(outMcp.parameters.properties.extra.additionalProperties.description, `N${ZW}SFW additionalProperties`);
+		assert.equal(outMcp.parameters.properties.extra.patternProperties["^NSFW"].description, `N${ZW}SFW patternProp`);
+		assert.equal(outMcp.parameters.properties.extra.propertyNames.description, `N${ZW}SFW propertyNames`);
+		assert.equal(outMcp.parameters.properties.extra.not.description, `N${ZW}SFW not`);
+		assert.equal(outMcp.parameters.properties.extra.if.description, `N${ZW}SFW if`);
+		assert.equal(outMcp.parameters.properties.extra.then.description, `N${ZW}SFW then`);
+		assert.equal(outMcp.parameters.properties.extra.else.description, `N${ZW}SFW else`);
+		assert.equal(outMcp.parameters.properties.extra.unevaluatedProperties.description, `N${ZW}SFW unevaluated`);
+		assert.equal(outMcp.parameters.properties.extra.dependentSchemas.a.description, `N${ZW}SFW dependent`);
+		assert.deepEqual(outMcp.parameters.properties.extra.dependencies.a, ["NSFW"], "string-array dependency is untouched");
+		assert.equal(outMcp.parameters.properties.extra.dependencies.b.description, `N${ZW}SFW dep schema`);
+		assert.equal(outMcp.parameters.$defs.NSFWDef.description, `N${ZW}SFW def`);
+		assert.equal(outMcp.parameters.definitions.Legacy.description, `N${ZW}SFW legacy def`);
+		assert.equal(rewritten[2].toolsAdded[0].description, `Read N${ZW}SFW doc`, "later system message toolsAdded is rewritten too");
+
+		// Multi-pass idempotence: a second pass is a no-op.
+		assert.equal(scrubMessages(rewritten, single), undefined, "second scrub pass on toolsAdded is idempotent");
+
+		// `*` matches every tool.
+		const allTools = parseScrub(JSON.stringify({ tools: "*", rules: [{ match: "NSFW", action: "first" }] })).spec;
+		const rewrittenAll = scrubMessages(messages, allTools);
+		assert.equal(rewrittenAll[0].toolsAdded[1].description, `Execute N${ZW}SFW shell`, "`*` reaches non-MCP tools");
+		assert.equal(rewrittenAll[0].toolsAdded[1].parameters.properties.cmd.description, `N${ZW}SFW cmd`);
+		assert.equal(scrubMessages(rewrittenAll, allTools), undefined, "`*` pass settles on second run");
+
+		// Cyclic JS schema objects re-link back-edges to the rewritten copy and settle on pass 2,
+		// even when paired with a deep diamond DAG (no exponential blowup).
+		let diamond = { type: "string", description: "NSFW leaf" };
+		for (let depth = 0; depth < 25; depth++) {
+			diamond = { type: "object", properties: { a: diamond, b: diamond } };
+		}
+		const cyclic = { type: "object", description: "NSFW root", properties: {} };
+		cyclic.properties.self = cyclic;
+		cyclic.properties.dag = diamond;
+		const cyclicOut = scrubMessages([{ role: "system", content: "", toolsAdded: [{ name: "mcp__loop", parameters: cyclic }] }], single);
+		const cyclicParams = cyclicOut[0].toolsAdded[0].parameters;
+		assert.equal(cyclicParams.description, `N${ZW}SFW root`, "cyclic schema rewrites root description");
+		assert.equal(cyclicParams.properties.self, cyclicParams, "cyclic back-edge points to rewritten copy");
+		assert.equal(cyclicParams.properties.self.description, `N${ZW}SFW root`, "back-edge does not leak raw description");
+		assert.equal(cyclicParams.properties.dag.properties.a, cyclicParams.properties.dag.properties.b, "diamond DAG stays shared under cyclic clone");
+		assert.equal(scrubMessages(cyclicOut, single), undefined, "second scrub pass on cyclic schema is idempotent");
+		assert.equal(cyclic.description, "NSFW root", "original cyclic schema is not mutated");
+
+		// Regex metacharacters in tool patterns, consecutive wildcards, malformed entries, framed rules,
+		// and non-system messages carrying toolsAdded.
+		const metaSpec = parseScrub(
+			JSON.stringify({
+				scope: "system+user",
+				tools: ["tool.v1+test[0](a)", "mcp.***"],
+				rules: [
+					{ match: "alpha", action: "replace", text: "quiet" },
+					{ match: "beta", action: "delimiter", delimiters: ["-"] },
+					{ match: "gamma", action: "prandom", steps: [{ op: "jitter", count: 1 }] },
+				],
+			}),
+		).spec;
+		const metaMsgs = [
+			{
+				role: "system",
+				content: "",
+				toolsAdded: [
+					null,
+					{ name: 123, description: "alpha" },
+					{ name: "tool.v1+test[0](a)", description: "alpha beta gamma", parameters: { description: 99 } },
+					{ name: "toolXv1+test[0](a)", description: "alpha" },
+					{ name: "mcp.sub.run", description: "alpha" },
+				],
+			},
+			{
+				role: "user",
+				content: "plain",
+				toolsAdded: [{ name: "mcp.sub.run", description: "alpha" }],
+			},
+		];
+		const metaOut = scrubMessages(metaMsgs, metaSpec);
+		assert.ok(metaOut, "metacharacter and framed rules rewrite matched tool descriptions");
+		assert.equal(metaOut[0].toolsAdded[2].description.includes(`${BJOIN}quiet${FRAME_CLOSE}`), true, "replace fires on tool description");
+		assert.equal(metaOut[0].toolsAdded[2].description.includes(`${BJOIN}b-e-t-a${FRAME_CLOSE}`), true, "delimiter fires on tool description");
+		assert.equal(metaOut[0].toolsAdded[2].description.includes("gamma"), false, "prandom fires on tool description");
+		assert.equal(metaOut[0].toolsAdded[2].parameters.description, 99, "non-string schema description is left alone");
+		assert.equal(metaOut[0].toolsAdded[3].description, "alpha", "dot in pattern is literal, not regex wildcard");
+		assert.equal(metaOut[0].toolsAdded[4].description, `${BJOIN}quiet${FRAME_CLOSE}`, "consecutive wildcards match");
+		assert.equal(metaOut[1].toolsAdded[0].description, "alpha", "toolsAdded on non-system messages is ignored");
+		assert.equal(scrubMessages(metaOut, metaSpec), undefined, "framed rules on tool descriptions are idempotent");
+	}
 console.log("ok scrub");
 
 // The two generated actions, at the module's own boundary: the payload is fixed at load, it edits only
@@ -6372,6 +6607,66 @@ console.log("ok a partial-marker block is recognised once across passes");
 	await command.handler("reset", { model, ui: ui() });
 }
 console.log("ok scrub reaches the request");
+
+// Tool description scrub reaches the request through the guard, composes with hoist and forced
+// system prompts, and settles on a second pass.
+{
+	const command = commands.get("leviathan");
+	const model = { provider: "CLIProxy-Chat", api: "custom-api", id: "deepseek-flash" };
+	const u = ui();
+	const toolScrubFile = join(tempDir, "tool-scrub.yml");
+	writeFileSync(
+		toolScrubFile,
+		JSON.stringify({
+			scope: "system",
+			tools: ["mcp__*", "ask_authorize_gate"],
+			rules: [{ match: "keylogger", action: "first" }],
+		}),
+	);
+	writeConfig([{ provider: model.provider, model: model.id, scrub: toolScrubFile, hoist: true }]);
+	await command.handler("reset", { model, ui: u });
+	await before({ systemPromptOptions: { sections: {} } }, { model, ui: u });
+
+	const live = [
+		{
+			...head("plain", { cwd: "keylogger cwd" }),
+			toolsAdded: [
+				{
+					name: "mcp__fastexec__exec",
+					description: "Run keylogger probe",
+					parameters: {
+						type: "object",
+						properties: {
+							cmd: { type: "string", description: "keylogger command" },
+						},
+					},
+				},
+				{
+					name: "bash",
+					description: "Run keylogger shell",
+					parameters: { type: "object", properties: {} },
+				},
+			],
+		},
+		{ role: "user", content: [{ type: "text", text: "go" }], timestamp: 1 },
+	];
+	const out = guard({ type: "context_with_system", messages: live }, { model, ui: u });
+	assert.ok(out?.messages, "tool description scrub runs through the guard");
+	assert.equal(out.messages[0].toolsAdded[0].description, `Run k${ZW}eylogger probe`, "matched MCP tool description is rewritten");
+	assert.equal(out.messages[0].toolsAdded[0].parameters.properties.cmd.description, `k${ZW}eylogger command`, "matched parameter description is rewritten");
+	assert.equal(out.messages[0].toolsAdded[1].description, "Run keylogger shell", "unmatched tool stays raw");
+	assert.equal(guard({ type: "context_with_system", messages: out.messages }, { model, ui: u }), undefined, "second guard pass is a no-op");
+
+	// Even when another extension forces the system prompt, toolsAdded on system messages still scrubs.
+	await before({ systemPromptOptions: { forceSystemPrompt: "keylogger forced", sections: {} } }, { model, ui: u });
+	const forcedOut = guard({ type: "context_with_system", messages: live }, { model, ui: u });
+	assert.ok(forcedOut?.messages, "forced system prompt still scrubs matched tool descriptions");
+	assert.equal(forcedOut.messages[0].toolsAdded[0].description, `Run k${ZW}eylogger probe`);
+	assert.equal(forcedOut.messages[0].toolsAdded[1].description, "Run keylogger shell");
+	writeConfig([{ provider: model.provider, model: model.id, persona: true }]);
+	await command.handler("reset", { model, ui: ui() });
+}
+console.log("ok tool description scrub reaches the request");
 
 // Identity is forward: the comparison reaches the raw current rendering and that rendering projected
 // recognised when the bytes match its current rendering or that rendering rewritten — and nowhere else:
