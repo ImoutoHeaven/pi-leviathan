@@ -27,10 +27,10 @@ npm install --no-audit --no-fund
 pi install /path/to/pi-leviathan
 ```
 
-`pi -e ./index.ts` loads the extension for a single run. `index.ts` resolves `prompt.md`, `config.js`,
-`channel.js`, `cot.js`, `gate.js`, `turns.js`, `forge.js`, `scrub.js`, `hoist.js` and `commands.ts` from
-its own directory. If `yaml` is missing, `turns` is disabled and the shipped `scrub.yml` no longer parses
-(a JSON `scrub` rule file still does); the remaining nine slots keep working.
+`pi -e ./index.ts` loads the extension for a single run. `index.ts` loads modules from `src/` and
+resolves the shipped rule files (`prompt.md`, `turn0.yml`, `scrub.yml`, `gate.yml`) from `rules/`.
+If `yaml` is missing, `turns` is disabled and the shipped `scrub.yml` and `gate.yml` no longer parse
+(JSON `scrub` and `gate` files still do); the remaining slots keep working.
 
 ## Configure
 
@@ -650,18 +650,25 @@ gate validates its own key sets, the code shape, the verdicts, the template slot
 
 ## Files
 
-- `index.ts`: Pi extension hooks, system-prompt projection, and tool registration.
-- `commands.ts`: `/leviathan` slash command and argument completions.
-- `config.js`: `leviathan.json` parser, validation, rule matcher, and layer resolver.
-- `channel.js`: `PI_LEVIATHAN` cross-process payload encoding and PID checks.
-- `cot.js`: `cot` formatting, `cotPair` construction, `transcribe` writer, and `beat` markers.
-- `hoist.js`: the `hoist` layout — section extraction and the leading block.
-- `forge.js`: cross-model chain-of-thought refilling and prefix-stability check.
-- `turns.js`: YAML turn-file parser, byte-keyed file cache, and message builder.
-- `scrub.js`: rule-file parser, the seven actions, and the outbound rewrite with its inverse.
-- `gate.js`: `gate.yml` parser, the declaration it builds, and the `ask_authorize_gate` rulings.
-- `prompt.md`, `turn0.yml`, `scrub.yml` and `gate.yml`: default files used when `persona`, `turns`,
-  `scrub` or `gate` is `true`.
+- `index.ts`: Pi extension entry point wiring lifecycle hooks and `/leviathan` commands.
+- `src/yaml-cache.js`: shared YAML parser and byte-keyed file cache.
+- `src/config.js`: `leviathan.json` parser, validation, rule matcher, shipped-rule path resolution, and layer resolver.
+- `src/hoist.js`: the `hoist` layout — section extraction and the leading `<system_context>` block.
+- `src/beat.js`: `[turn <position>]` marker stamping and clearing.
+- `src/cot.js`: `cot` formatting, `cotPair` construction, and fence parsing primitives.
+- `src/channel.js`: `PI_LEVIATHAN` cross-process payload encoding and PID checks.
+- `src/commands.ts`: `/leviathan` slash command and argument completions.
+- `src/forge.js`: cross-model chain-of-thought refilling and prefix-stability check.
+- `src/transcribe.js`: `transcribe` writer (`true` and `"strict"`) and envelope/signature scrubbing.
+- `src/turns.js`: YAML turn-file parser and message builder.
+- `src/scrub.js`: rule-file parser, the seven actions, and the outbound rewrite with its inverse.
+- `src/gate.js`: `gate.yml` parser, the declaration it builds, and the `ask_authorize_gate` rulings.
+- `src/state.ts`: extension state, process-answer mirror, decision builder, and status/delivery tracking.
+- `src/tools.ts`: gate and cot tool registration, active tool synchronization, and turn preflight checks.
+- `src/actions.ts`: `reapply`, `configure`, `remember`, `reset`, and status panel formatting.
+- `src/pipeline.ts`: `context_with_system` request pipeline and forced-prompt synchronization.
+- `rules/`: pre-shipped default files (`prompt.md`, `turn0.yml`, `scrub.yml`, `gate.yml`) used when
+  `persona`, `turns`, `scrub`, or `gate` is `true`.
 
 ## Check
 

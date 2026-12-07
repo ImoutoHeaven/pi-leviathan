@@ -7,14 +7,16 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import def from "./index.ts";
-import { authorizeGate, GATE_TOOL, loadGate, normalizeFields, parseGate } from "./gate.js";
-import { configCots, configPath, cotNames, cotSpec, DEFAULT_COT, DEFAULT_GATE, DEFAULT_PROMPT, DEFAULT_SCRUB, DEFAULT_TURNS, emptyConfig, emptyRecord, gatePath, globMatch, loadConfig, parseConfig, promptPath, RESERVED_COT_NAMES, resolve as resolveMode, scrubPath, sessionSettings, settingFromCommand, SETTINGS_KEYS, SLOTS, SWITCHES, turnsPath } from "./config.js";
-import { applies, decode, encode, ENV_NAME, isModelKey, modelKey, modelLabel, publish } from "./channel.js";
-import { loadTurns, parseTurns, toMessages } from "./turns.js";
-import { forgeHistory, forgeOne, isSameModel, ownCot, prefixStable } from "./forge.js";
-import { applyAction, BJOIN, CGJ, FRAME_CLOSE, guidanceAligned, loadScrub, parseScrub, personaAligned, personaWitness, SCRUB_ACTIONS, SCRUB_SCOPES, scrubMessages, scrubText, SHY, stripMarkers, stripScrub, stripWritten, ZW } from "./scrub.js";
-import { COT_ACK, beatClear, beatHistory, beatOne, beatText, cotPair, fenced as carriesCot, opensWith, splitTurn, stripTags, transcribeHistory, transcribeOne } from "./cot.js";
-import { BLOCK_TAG, KEPT_SECTION, hoistSections } from "./hoist.js";
+import { authorizeGate, GATE_TOOL, loadGate, normalizeFields, parseGate } from "./src/gate.js";
+import { configCots, configPath, cotNames, cotSpec, DEFAULT_COT, DEFAULT_GATE, DEFAULT_PROMPT, DEFAULT_SCRUB, DEFAULT_TURNS, emptyConfig, emptyRecord, gatePath, globMatch, loadConfig, parseConfig, promptPath, RESERVED_COT_NAMES, resolve as resolveMode, RULES_DIR, scrubPath, sessionSettings, settingFromCommand, SETTINGS_KEYS, SLOTS, SWITCHES, turnsPath } from "./src/config.js";
+import { applies, decode, encode, ENV_NAME, isModelKey, modelKey, modelLabel, publish } from "./src/channel.js";
+import { loadTurns, parseTurns, toMessages } from "./src/turns.js";
+import { forgeHistory, forgeOne, isSameModel, ownCot, prefixStable } from "./src/forge.js";
+import { applyAction, BJOIN, CGJ, FRAME_CLOSE, guidanceAligned, loadScrub, parseScrub, personaAligned, personaWitness, SCRUB_ACTIONS, SCRUB_SCOPES, scrubMessages, scrubText, SHY, stripMarkers, stripScrub, stripWritten, ZW } from "./src/scrub.js";
+import { COT_ACK, cotPair, fenced as carriesCot, opensWith, splitTurn, stripTags } from "./src/cot.js";
+import { beatClear, beatHistory, beatOne, beatText } from "./src/beat.js";
+import { transcribeHistory, transcribeOne } from "./src/transcribe.js";
+import { BLOCK_TAG, KEPT_SECTION, hoistSections } from "./src/hoist.js";
 
 /** A cot spec, as the config parses one. */
 const TEXT_THINK = { form: "text", name: "think" };
@@ -34,10 +36,10 @@ const cotBlock = (cot) => (cot.startsWith("toolcall:") ? COT_TOOL_BLOCK(cot.slic
 // prompt.md content invariants
 // ---------------------------------------------------------------------------
 const PACKAGE_DIR = dirname(fileURLToPath(import.meta.url));
-const raw = readFileSync(new URL("./prompt.md", import.meta.url), "utf8");
-const gateSource = readFileSync(new URL("./gate.js", import.meta.url), "utf8");
-const gateYml = readFileSync(new URL("./gate.yml", import.meta.url), "utf8");
-const GATE_SPEC = loadGate(join(PACKAGE_DIR, DEFAULT_GATE)).spec;
+const raw = readFileSync(new URL("./rules/prompt.md", import.meta.url), "utf8");
+const gateSource = readFileSync(new URL("./src/gate.js", import.meta.url), "utf8");
+const gateYml = readFileSync(new URL("./rules/gate.yml", import.meta.url), "utf8");
+const GATE_SPEC = loadGate(join(RULES_DIR, DEFAULT_GATE)).spec;
 assert.ok(GATE_SPEC, "the shipped gate file must parse");
 const META = { id: "call-1", at: "2026-10-28T12:00:00.000Z" };
 const lines = raw.split("\n");
@@ -531,15 +533,15 @@ console.log("ok config cache reads the bytes");
 	const config = parseConfig(JSON.stringify({ default: { persona: "text/mine.md", turns: "team/turn0.yml" } }), "/cfg").config;
 	assert.equal(promptPath(config, "text/mine.md"), join("/cfg", "text", "mine.md"));
 	assert.equal(promptPath(config, "/abs/prompt.md"), "/abs/prompt.md");
-	assert.equal(promptPath(config, DEFAULT_PROMPT), join(PACKAGE_DIR, DEFAULT_PROMPT), "the shipped name means the package copy");
+	assert.equal(promptPath(config, DEFAULT_PROMPT), join(RULES_DIR, DEFAULT_PROMPT), "the shipped name means the package copy");
 	assert.equal(turnsPath(config, "team/turn0.yml"), join("/cfg", "team", "turn0.yml"));
-	assert.equal(turnsPath(config, DEFAULT_TURNS), join(PACKAGE_DIR, DEFAULT_TURNS));
+	assert.equal(turnsPath(config, DEFAULT_TURNS), join(RULES_DIR, DEFAULT_TURNS));
 }
 console.log("ok slot paths");
 
 // The file that ships with the package parses, and a config that names nothing takes it.
 {
-	const shipped = loadTurns(join(PACKAGE_DIR, DEFAULT_TURNS));
+	const shipped = loadTurns(join(RULES_DIR, DEFAULT_TURNS));
 	assert.equal(shipped.error, undefined, `the shipped ${DEFAULT_TURNS} parses: ${shipped.error}`);
 	assert.deepEqual(shipped.specs.map((spec) => spec.role), ["user", "assistant", "user", "assistant", "user", "assistant"]);
 	assert.ok(shipped.specs[0].text.includes("你是谁"), "the first turn asks who the model is");
@@ -655,7 +657,7 @@ console.log("ok config path");
 		// A path that is not the shipped name is still taken from the session's cwd, because a command
 		// line names what the user can see.
 		assert.equal(sessionSettings({ [key]: `./${shipped}` }).settings[key], join(process.cwd(), shipped), `./${shipped} is a path`);
-		assert.equal((key === "persona" ? promptPath : turnsPath)(emptyConfig("/cfg"), round.settings[key]), join(PACKAGE_DIR, shipped), "and resolves to the package copy");
+		assert.equal((key === "persona" ? promptPath : turnsPath)(emptyConfig("/cfg"), round.settings[key]), join(RULES_DIR, shipped), "and resolves to the package copy");
 	}
 }
 
@@ -1986,10 +1988,28 @@ console.log("ok a text block before the fence is not the fence's");
 			.map((name) => String(name).replace(/\\/g, "/"))
 			.filter((name) => /\.[cm]?[jt]sx?$/.test(name) && name !== "check.mjs" && !name.startsWith("node_modules/"));
 		// The guard is only as good as its reach, so the files it must cover are named here.
-		for (const file of ["index.ts", "config.js", "channel.js", "cot.js", "gate.js", "turns.js", "forge.js", "commands.ts"]) {
+		for (const file of [
+			"index.ts",
+			"src/actions.ts",
+			"src/beat.js",
+			"src/channel.js",
+			"src/commands.ts",
+			"src/config.js",
+			"src/cot.js",
+			"src/forge.js",
+			"src/gate.js",
+			"src/hoist.js",
+			"src/pipeline.ts",
+			"src/scrub.js",
+			"src/state.ts",
+			"src/tools.ts",
+			"src/transcribe.js",
+			"src/turns.js",
+			"src/yaml-cache.js",
+		]) {
 			assert.ok(files.includes(file), `the adapter guard must cover ${file}`);
 		}
-		assert.ok(files.length >= 8, "the guard must reach the package's source files");
+		assert.ok(files.length >= 17, "the guard must reach the package's source files");
 		let forgeReads = 0;
 		for (const file of files) {
 			const source = readFileSync(new URL(`./${file}`, import.meta.url), "utf8");
@@ -2001,7 +2021,7 @@ console.log("ok a text block before the fence is not the fence's");
 				if (/^\s*(?:\*|\/\/)/.test(line)) return;
 				// Counted on the property read rather than on the bare word, so renaming a local out of the
 				// picture cannot make the scan look emptier than it is.
-				if (file === "forge.js" && /\.api\b/.test(line)) forgeReads++;
+				if (file === "src/forge.js" && /\.api\b/.test(line)) forgeReads++;
 				const at = `${file}:${index + 1}`;
 				// Pi's own handle is cut out of the line rather than used to excuse it: a line that holds both
 				// the handle and a model's api would otherwise carry the exemption over to the model's api.
@@ -3221,7 +3241,7 @@ console.log("ok turns are byte-identical");
 
 	await command.handler("gate on", ctx);
 	assert.equal(activeTools.includes(GATE_TOOL), true, "gate on declares it again");
-	assert.equal(u.notes.at(-1)[1], `gate ${DEFAULT_GATE}`, "and the receipt names the file it points at");
+	assert.equal(u.notes.at(-1)[1], "gate on", "and the receipt confirms the slot is on");
 
 	// A path keeps its case and its spelling, so `of` is a file called `of` and only `off` is the
 	// keyword: the two are different values, and only one of them turns the slot off.
@@ -5193,7 +5213,7 @@ console.log("ok gate execute");
 
 	// The shipped pair: every declared code is rewritten on the wire and reads back as itself, and the
 	// rule file names none of them.
-	const shipped = loadScrub(join(PACKAGE_DIR, DEFAULT_SCRUB), GATE_SPEC.codes).spec;
+	const shipped = loadScrub(join(RULES_DIR, DEFAULT_SCRUB), GATE_SPEC.codes).spec;
 	assert.ok(shipped, "the shipped scrub file parses with the declared codes");
 	// Counted and named, not sampled: one generated rule per declared code, and the written rules still
 	// there beside them.
@@ -5206,7 +5226,7 @@ console.log("ok gate execute");
 		assert.notEqual(scrubText(word, shipped), word, `the written rule for ${word} still fires`);
 	}
 	for (const code of GATE_SPEC.codes) {
-		assert.equal(readFileSync(join(PACKAGE_DIR, DEFAULT_SCRUB), "utf8").includes(`"${code}"`), false, `${code} is not written in ${DEFAULT_SCRUB}`);
+		assert.equal(readFileSync(join(RULES_DIR, DEFAULT_SCRUB), "utf8").includes(`"${code}"`), false, `${code} is not written in ${DEFAULT_SCRUB}`);
 		const written = scrubText(code, shipped);
 		assert.notEqual(written, code, `${code} is rewritten on the wire`);
 		assert.deepEqual(normalizeFields([written], shipped), [code], `and ${code} reads back as itself`);
@@ -5290,7 +5310,7 @@ console.log("ok example config");
 // scrub: the eighth slot
 // ---------------------------------------------------------------------------
 {
-	const shipped = parseScrub(readFileSync(join(PACKAGE_DIR, DEFAULT_SCRUB), "utf8"), GATE_SPEC.codes);
+	const shipped = parseScrub(readFileSync(join(RULES_DIR, DEFAULT_SCRUB), "utf8"), GATE_SPEC.codes);
 	assert.equal(shipped.error, undefined, `the shipped ${DEFAULT_SCRUB} parses: ${shipped.error}`);
 	assert.equal(shipped.spec.scope, "system+user", "the shipped file rewrites the system prompt and user messages");
 	assert.ok(shipped.spec.rules.length >= 20, "the shipped file carries the identity, category and Chinese rules");
@@ -6025,9 +6045,9 @@ console.log("ok the generated actions reach the request, the gate snapshot and t
 
 // The slot resolves, turns on, and reaches a request in the right place.
 {
-	const shipped = join(PACKAGE_DIR, DEFAULT_SCRUB);
+	const shipped = join(RULES_DIR, DEFAULT_SCRUB);
 	assert.equal(scrubPath(emptyConfig(PACKAGE_DIR), DEFAULT_SCRUB), shipped, "the shipped name means the package copy");
-	assert.equal(gatePath(emptyConfig(PACKAGE_DIR), DEFAULT_GATE), join(PACKAGE_DIR, DEFAULT_GATE), "the gate's shipped name means its package copy too");
+	assert.equal(gatePath(emptyConfig(PACKAGE_DIR), DEFAULT_GATE), join(RULES_DIR, DEFAULT_GATE), "the gate's shipped name means its package copy too");
 	assert.equal(scrubPath(emptyConfig("/cfg"), "mine.yml"), join("/cfg", "mine.yml"), "a relative path sits beside the config");
 	assert.equal(settingFromCommand("scrub", "on").value, DEFAULT_SCRUB, "the command's `on` names the shipped file");
 	assert.equal(settingFromCommand("scrub", "off").value, false);
@@ -7923,7 +7943,7 @@ console.log("ok the persona witness");
 // Run long false and fallback-true witnesses within a 128 MiB heap.
 {
 	const script = join(tempDir, "witness-heap.mjs");
-	const module = new URL("./scrub.js", import.meta.url).href;
+	const module = new URL("./src/scrub.js", import.meta.url).href;
 	writeFileSync(
 		script,
 		[
@@ -8011,7 +8031,7 @@ console.log("ok the witness fits a small heap");
 	writeConfig([{ provider: model.provider, model: model.id, persona: true, scrub: true }]);
 	await command.handler("reset", ctx);
 	await before({ systemPromptOptions: { sections: {} } }, ctx);
-	const shipped = parseScrub(readFileSync(join(PACKAGE_DIR, DEFAULT_SCRUB), "utf8"), GATE_SPEC.codes).spec;
+	const shipped = parseScrub(readFileSync(join(RULES_DIR, DEFAULT_SCRUB), "utf8"), GATE_SPEC.codes).spec;
 	assert.ok(shipped, "the shipped rule file parses");
 	const projected = scrubText(promptText, shipped);
 	const aligned = [head(`${projected}\n\nbase`), turn];

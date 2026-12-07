@@ -1,21 +1,3 @@
-/**
- * The cross-model CoT refill.
- *
- * Pi drops a thinking block whenever the request targets a different model than the one that
- * produced the message (`pi-ai/dist/api/transform-messages.js`):
- *
- *     const isSameModel = assistantMsg.provider === model.provider &&
- *                         assistantMsg.api      === model.api      &&
- *                         assistantMsg.model    === model.id;
- *     if (block.type === "thinking") { if (!isSameModel) return []; ... }
- *
- * `forge` copies that exact predicate and promotes readable reasoning on foreign turns into the
- * configured `cot` fence while preserving the turn's original `(provider, api, model)` stamp and
- * `thinking` blocks so Pi strips foreign blocks and signatures downstream. When a foreign turn
- * carries both native `thinking` and an inline fence or live cot tool call, `forge` merges them
- * into a single trace so neither native reasoning nor inline notes are lost.
- */
-
 import {
 	afterCotPair,
 	cotPair,
@@ -37,15 +19,11 @@ import {
 
 export { ownCot };
 
-/** Pi's own predicate, copied field for field so the two never drift. */
+// Mirrors Pi's exact same-model check in pi-ai/dist/api/transform-messages.js.
 export function isSameModel(message, live) {
 	return message?.provider === live?.provider && message?.api === live?.api && message?.model === live?.id;
 }
 
-/**
- * One foreign assistant message's forged form as the replacement message list, or null when left as
- * it is.
- */
 export function forgeOne(message, live, spec, index = 0, names = [spec?.name]) {
 	if (message?.role !== "assistant" || !Array.isArray(message.content)) return null;
 	if (failedStop(message)) return null;
@@ -56,7 +34,6 @@ export function forgeOne(message, live, spec, index = 0, names = [spec?.name]) {
 	const { thinking, interior, hadFence, tail } = alreadyExtracted
 		? { ...splitThinking(message, names), interior: "", hadFence: false, tail: visibleTail(message) }
 		: splitTurn(message, names);
-	// Without readable thinking blocks that Pi would drop on a model switch, forge has nothing to refill.
 	if (!thinking) return null;
 	const thinkingBlocks = message.content.filter((b) => b?.type === "thinking");
 
@@ -75,8 +52,6 @@ export function forgeOne(message, live, spec, index = 0, names = [spec?.name]) {
 		const standalone = tail.length === 0;
 		const pair = cotPair(cot, spec.name, pairId(`${index}\u0000${cot}`, message, standalone), message);
 		if (standalone) return pair;
-		// The turn keeps every block it had, in its own order, with the fence as one text block at the
-		// head: a `toolcall:` turn carries its reasoning as a call, so no text has to be rewritten.
 		return [...pair, hadFence ? { ...message, content: [...thinkingBlocks, ...tailBlocks(tail)], forgedCot: true } : message];
 	}
 
@@ -88,10 +63,6 @@ export function forgeOne(message, live, spec, index = 0, names = [spec?.name]) {
 	return [nextMsg];
 }
 
-/**
- * Refill readable reasoning across all foreign turns in `messages`. Returns `messages` itself when
- * nothing changed.
- */
 export function forgeHistory(messages, live, spec, names = [spec?.name]) {
 	if (!Array.isArray(messages) || !live?.provider || !live?.id || !spec) return messages;
 	let changed = false;
@@ -113,7 +84,6 @@ export function forgeHistory(messages, live, spec, names = [spec?.name]) {
 	return changed ? out : messages;
 }
 
-/** The first index at which two message lists differ, or null when one is a prefix of the other. */
 export function prefixStable(previous, next) {
 	const shared = Math.min(previous.length, next.length);
 	for (let i = 0; i < shared; i++) {

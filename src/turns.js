@@ -1,63 +1,13 @@
-/**
- * The fabricated conversation: the file format, its parse, its cache, and its mapping to messages.
- *
- * One YAML item is one message, and item order is conversation order. The block is spliced ahead of
- * the first non-system message, so the model reads it as history rather than as a request, and it is
- * rebuilt from the file on every request: the transcript records nothing for it.
- */
-
-import { createRequire } from "node:module";
-import { cotPair, cotText, pairId, zeroUsage } from "./cot.js";
-import { readFileSync } from "node:fs";
 import { basename } from "node:path";
+import { cotPair, cotText, pairId, zeroUsage } from "./cot.js";
+import { cachedFile, parseYamlDocuments, parseYamlText } from "./yaml-cache.js";
 
-const require = createRequire(import.meta.url);
-let YAML = null;
-try {
-	YAML = require("yaml");
-} catch {
-	YAML = null;
-}
+// Re-export for src/scrub.js without modifying it.
+export { cachedFile, parseYamlText };
 
-const MISSING = "the yaml package is not installed (run npm install in the pi-leviathan directory)";
 const KEYS = ["user", "assistant", "result"];
 const TAKES = { user: ["text"], assistant: ["text", "cot", "call"] };
 const CALL_KEYS = ["name", "arguments"];
-
-const files = new Map();
-
-function firstLine(error) {
-	const text = String(error?.message ?? error).split("\n")[0].trim().replace(/:$/, "");
-	return text || "unreadable";
-}
-
-/**
- * A YAML document as data. One reader for every file this package loads as YAML, so the yaml
- * package is resolved from one place and a missing install reads the same everywhere.
- */
-export function parseYamlText(text) {
-	if (!YAML) return { error: MISSING };
-	try {
-		return { data: YAML.parse(text) };
-	} catch (error) {
-		return { error: `invalid YAML: ${String(error?.message ?? error).split("\n")[0]}` };
-	}
-}
-
-export function cachedFile(path, kind, parse) {
-	const key = `${kind}\u0000${path}`;
-	let text;
-	try {
-		text = readFileSync(path, "utf8");
-	} catch {
-		return { error: `${basename(path)} unreadable` };
-	}
-	const hit = files.get(key);
-	if (hit && hit.text === text) return hit;
-	const entry = { text, ...parse(text) };
-	files.set(key, entry);
-	return entry;
-}
 
 export function loadTurns(path) {
 	const hit = cachedFile(path, "turns", (text) => {
@@ -76,7 +26,7 @@ function fieldsOf(role, value, at) {
 	return { fields: value };
 }
 
-/** Track ancestors so shared aliases remain valid while cycles fail. */
+// Track ancestors so acyclic YAML aliases pass while cycles fail.
 function jsonValue(value, ancestors) {
 	if (value === null || typeof value === "string" || typeof value === "boolean") return true;
 	if (typeof value === "number") return Number.isFinite(value);
@@ -103,7 +53,6 @@ function callOf(value, at) {
 		if (!CALL_KEYS.includes(key)) return { error: `${at}: call carries ${key}, which it does not take` };
 	}
 	if (typeof value.name !== "string" || !value.name.trim()) return { error: `${at}: call needs a name` };
-	// A missing field takes an empty argument set; a written one, `null` included, must be a JSON mapping.
 	const args = value.arguments === undefined ? {} : value.arguments;
 	if (!args || typeof args !== "object" || Array.isArray(args)) return { error: `${at}: call arguments must be a mapping` };
 	if (!jsonValue(args, [])) return { error: `${at}: call arguments must hold JSON values` };
@@ -111,23 +60,9 @@ function callOf(value, at) {
 }
 
 export function parseTurns(text) {
-	if (!YAML) return { error: MISSING };
-	let documents;
-	try {
-		documents = YAML.parseAllDocuments(text);
-	} catch (error) {
-		return { error: firstLine(error) };
-	}
-	if (documents.length === 0) return { error: "the file is empty" };
-	if (documents.length > 1) return { error: "the file holds more than one document" };
-	const [document] = documents;
-	if (document.errors.length > 0) return { error: firstLine(document.errors[0]) };
-	let items;
-	try {
-		items = document.toJS();
-	} catch (error) {
-		return { error: firstLine(error) };
-	}
+	const parsed = parseYamlDocuments(text);
+	if (parsed.error) return { error: parsed.error };
+	const items = parsed.data;
 	if (!Array.isArray(items)) return { error: "the document is not a sequence" };
 	if (items.length === 0) return { error: "the sequence is empty" };
 
@@ -147,18 +82,18 @@ export function parseTurns(text) {
 		if (key === "user") {
 			const read = fieldsOf("user", item.user, at);
 			if (read.error) return { error: read.error };
-			const { text } = read.fields;
-			if (typeof text !== "string") return { error: `${at}: text must be a string` };
-			if (!text.trim()) return { error: `${at}: empty text` };
-			specs.push({ role: "user", text: text.trim() });
+			const { text: body } = read.fields;
+			if (typeof body !== "string") return { error: `${at}: text must be a string` };
+			if (!body.trim()) return { error: `${at}: empty text` };
+			specs.push({ role: "user", text: body.trim() });
 			continue;
 		}
 
 		if (key === "assistant") {
 			const read = fieldsOf("assistant", item.assistant, at);
 			if (read.error) return { error: read.error };
-			const { text = "", cot = "", call } = read.fields;
-			if (typeof text !== "string") return { error: `${at}: text must be a string` };
+			const { text: body = "", cot = "", call } = read.fields;
+			if (typeof body !== "string") return { error: `${at}: text must be a string` };
 			if (typeof cot !== "string") return { error: `${at}: cot must be a string` };
 			let normalized = null;
 			if (call !== undefined) {
@@ -166,8 +101,8 @@ export function parseTurns(text) {
 				if (readCall.error) return { error: readCall.error };
 				normalized = readCall.call;
 			}
-			if (!text.trim() && !normalized) return { error: `${at}: an assistant needs text or a call` };
-			specs.push({ role: "assistant", cot: cot.trim(), text: text.trim(), call: normalized });
+			if (!body.trim() && !normalized) return { error: `${at}: an assistant needs text or a call` };
+			specs.push({ role: "assistant", cot: cot.trim(), text: body.trim(), call: normalized });
 			if (normalized) pending = index;
 			continue;
 		}
@@ -218,7 +153,6 @@ export function toMessages(specs, { provider, api, model, cot }) {
 		if (visible) content.push({ type: "text", text: visible });
 		if (spec.call) {
 			lastCall = `tc_${index}`;
-			// Each render owns its arguments: a request hook may edit a call in place.
 			content.push({ type: "toolCall", id: lastCall, name: spec.call.name, arguments: structuredClone(spec.call.arguments) });
 		}
 		messages.push({
