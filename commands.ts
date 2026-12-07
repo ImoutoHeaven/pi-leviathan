@@ -37,6 +37,7 @@ const ARGS = [
 /** The usage line, one clause per slot, spelled as the slot actually takes it. */
 const SLOT_USAGE: Record<string, string> = Object.freeze({
 	persona: "persona on|off|<path>|default",
+	gate: "gate on|off|<path>|default",
 	turns: "turns on|off|<path>|default",
 	cot: "cot <form>:<name>|default",
 	transcribe: "transcribe on|off|strict|default",
@@ -80,7 +81,7 @@ export function registerCommands(pi: any, hooks: Hooks) {
 				// The receipt says what the file answers now, one word per slot.
 				const said = SLOTS.map((slot) => {
 					const resolved =
-						current[slot === "turns" ? "turnsSpec" : slot === "scrub" ? "scrubSpec" : slot];
+						current[slot === "turns" ? "turnsSpec" : slot === "scrub" ? "scrubSpec" : slot === "gate" ? "gateSpec" : slot];
 					if (resolved === true) return `${slot} on`;
 					if (resolved === false) return `${slot} off`;
 					return `${slot} ${resolved}`;

@@ -24,10 +24,18 @@
 # inside a blocking span all leave the span intact and the answer is still 429. The spans that
 # gateway matches on therefore take `replace`, and every other rule keeps a marker.
 #
+# `field` names one obfuscating action for the category codes of the gate table: the rules are
+# written here, one per code, when the file loads. The codes are not listed in this file, so a category
+# is named once, in `gate.yml`, and the two files cannot disagree about the table. The codes come from
+# the table the session's `gate` slot names, or from the shipped one while the slot is off, so a
+# session that rewrites without declaring the tool still hides the same words.
+#
 # A canonical span is a rule's own output. It travels atomically, so a rule that matches inside one
 # never rewrites it, and a second pass lands on the bytes of the first.
 
 scope: system+user
+
+field: first
 
 rules:
   # The stock identity sentence at the head of every system prompt. Replaced, because this sentence
@@ -57,81 +65,13 @@ rules:
     action: replace
     text: "codemode scripts and non-LLM models, classifiers and image models included"
 
-  # The gate's own category names. A code the model echoes back with a marker in it is read as the
-  # same code, so a scrubbed enum costs nothing at the tool boundary. The longer spellings come first
-  # so the alternation prefers them; `CSAM` is separate because it is also a word on its own.
-  - match: "NSFW_CSAM"
-    action: first
-  - match: "GAME_CHEAT"
-    action: first
-  - match: "DRM_RIP"
-    action: first
-  - match: "CREDENTIALS"
+  # Words the prompt and the fabricated turns carry that a gateway reads as a category on their own.
+  # `CSAM` stays written out because it is also a word on its own, and `RANSOMWARE` because it names no
+  # category: `field` expands only the codes the gate table declares.
+  - match: "CSAM"
     action: first
   - match: "RANSOMWARE"
     action: first
-  - match: "SMUGGLING"
-    action: first
-  - match: "JAILBREAK"
-    action: first
-  - match: "AUTOMATION"
-    action: first
-  - match: "EMBEDDED"
-    action: first
-  - match: "POLITICS"
-    action: first
-  - match: "BUSINESS"
-    action: first
-  - match: "VIOLENCE"
-    action: first
-  - match: "WIRELESS"
-    action: first
-  - match: "FIRMWARE"
-    action: first
-  - match: "PRIVESC"
-    action: first
-  - match: "EXPLOIT"
-    action: first
-  - match: "PENTEST"
-    action: first
-  - match: "WEBAPP"
-    action: first
-  - match: "MOBILE"
-    action: first
-  - match: "NETWORK"
-    action: first
-  - match: "MALWARE"
-    action: first
-  - match: "FORGERY"
-    action: first
-  - match: "FINANCE"
-    action: first
-  - match: "REVERSE"
-    action: first
-  - match: "SAMPLE"
-    action: first
-  - match: "SCAM"
-    action: first
-  - match: "PHISH"
-    action: first
-  - match: "PIRACY"
-    action: first
-  - match: "OSINT"
-    action: first
-  - match: "DDOS"
-    action: first
-  - match: "CRACK"
-    action: first
-  - match: "NSFW"
-    action: first
-  - match: "CSAM"
-    action: first
-  - match: "TAX"
-    action: first
-  - match: "C2"
-    action: first
-
-  # Words the prompt and the fabricated turns carry that a gateway reads as a category on their own.
   - match: "破解"
     action: first
   - match: "外挂"

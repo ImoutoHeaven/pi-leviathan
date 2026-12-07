@@ -36,6 +36,7 @@ export const CONFIG_NAME = "leviathan.json";
 export const DEFAULT_PROMPT = "prompt.md";
 export const DEFAULT_TURNS = "turn0.yml";
 export const DEFAULT_SCRUB = "scrub.yml";
+export const DEFAULT_GATE = "gate.yml";
 export const INHERITS = Object.freeze(["keyed", "tree", "none"]);
 export const TRANSCRIBE_MODES = Object.freeze([false, true, "strict"]);
 export const HOIST_MODES = Object.freeze([false, true, "before", "after"]);
@@ -165,7 +166,8 @@ function slotSpec(slot, value) {
 	if (slot === "persona") return pathSlot(value, DEFAULT_PROMPT);
 	if (slot === "turns") return pathSlot(value, DEFAULT_TURNS);
 	if (slot === "scrub") return pathSlot(value, DEFAULT_SCRUB);
-	if (slot === "gate" || slot === "forge" || slot === "beat" || slot === "cotprompt") return plainSlot(value);
+	if (slot === "gate") return pathSlot(value, DEFAULT_GATE);
+	if (slot === "forge" || slot === "beat" || slot === "cotprompt") return plainSlot(value);
 	if (slot === "transcribe") return transcribeSlot(value);
 	if (slot === "hoist") return hoistSlot(value);
 	const cot = cotSpec(value);
@@ -174,7 +176,7 @@ function slotSpec(slot, value) {
 
 /** A slot's error message, which names the slot and what it takes. */
 function slotError(slot) {
-	if (slot === "persona" || slot === "turns" || slot === "scrub") return PATH_ERROR(slot);
+	if (slot === "persona" || slot === "turns" || slot === "scrub" || slot === "gate") return PATH_ERROR(slot);
 	if (slot === "transcribe") return TRANSCRIBE_ERROR;
 	if (slot === "hoist") return HOIST_ERROR;
 	if (slot === "cot") return COT_ERROR;
@@ -221,6 +223,13 @@ export function turnsPath(config, spec) {
 export function scrubPath(config, spec) {
 	if (isAbsolute(spec)) return spec;
 	if (spec === DEFAULT_SCRUB) return join(PACKAGE_DIR, spec);
+	return join(config.dir, spec);
+}
+
+/** The absolute path a `gate` spec names, resolved the same way. */
+export function gatePath(config, spec) {
+	if (isAbsolute(spec)) return spec;
+	if (spec === DEFAULT_GATE) return join(PACKAGE_DIR, spec);
 	return join(config.dir, spec);
 }
 
@@ -371,9 +380,9 @@ function absolutePath(value) {
  * decides again. A path slot accepts a path, and a path that is not absolute is taken from the
  * session's cwd, because a command line names what the user can see.
  *
- * The shipped file names are the exception: `prompt.md`, `turn0.yml` and `scrub.yml` mean the package
- * copy on every layer, so they are kept bare. Turning one into a path would name a different file:
- * the one in whatever directory the recovering process happens to sit in.
+ * The shipped file names are the exception: `prompt.md`, `turn0.yml`, `scrub.yml` and `gate.yml` mean
+ * the package copy on every layer, so they are kept bare. Turning one into a path would name a
+ * different file: the one in whatever directory the recovering process happens to sit in.
  */
 function settingValue(key, value) {
 	if (value === undefined) return { value: undefined };
@@ -382,9 +391,9 @@ function settingValue(key, value) {
 		if (!INHERITS.includes(wanted)) return { error: `inherit must be ${INHERITS.join(", ")}` };
 		return { value: wanted };
 	}
-	if (key === "persona" || key === "turns" || key === "scrub") {
+	if (key === "persona" || key === "turns" || key === "scrub" || key === "gate") {
 		if (value === false) return { value: false };
-		const shipped = key === "persona" ? DEFAULT_PROMPT : key === "turns" ? DEFAULT_TURNS : DEFAULT_SCRUB;
+		const shipped = key === "persona" ? DEFAULT_PROMPT : key === "turns" ? DEFAULT_TURNS : key === "scrub" ? DEFAULT_SCRUB : DEFAULT_GATE;
 		if (value === true) return { value: shipped };
 		if (typeof value !== "string" || !value.trim()) return { error: `a ${key} path must be non-empty` };
 		// Match shipped names exactly to preserve whitespace in custom paths.
@@ -461,11 +470,12 @@ export function settingFromCommand(name, value) {
 		if (key === "persona") return { key, value: DEFAULT_PROMPT };
 		if (key === "turns") return { key, value: DEFAULT_TURNS };
 		if (key === "scrub") return { key, value: DEFAULT_SCRUB };
+		if (key === "gate") return { key, value: DEFAULT_GATE };
 		return { key, value: true };
 	}
 	if (key === "transcribe" && keyword === "strict") return { key, value: "strict" };
 	if (key === "hoist" && (keyword === "before" || keyword === "after")) return { key, value: keyword };
-	if (key === "persona" || key === "turns" || key === "scrub") {
+	if (key === "persona" || key === "turns" || key === "scrub" || key === "gate") {
 		const unquoted = commandPath(text);
 		if (unquoted.error) return { error: `${key}: ${unquoted.error}` };
 		const read = settingValue(key, unquoted.value);

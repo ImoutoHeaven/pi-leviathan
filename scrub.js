@@ -38,9 +38,8 @@
  */
 
 import { createHash } from "node:crypto";
-import { createRequire } from "node:module";
 import { basename } from "node:path";
-import { cachedFile } from "./turns.js";
+import { cachedFile, parseYamlText } from "./turns.js";
 
 /** U+200B, the zero-width space: the marker that survives the widest range of gateways. */
 export const ZW = "\u200b";
@@ -74,9 +73,22 @@ const WRITTEN_MARK = /[\u200b\u00ad\u034f]/;
 /** Every marker a rule can write, for the strip that takes them all off at once. */
 const WRITTEN_MARK_ALL = /[\u200b\u00ad\u034f]/g;
 
+/**
+ * The format characters a rewrite leaves behind, minus the frame joiner. A code the model echoes back
+ * arrives with whatever markers it read, and this is the one place that knows which characters those
+ * are; the joiner stays because it is reserved syntax, so a half-frame fails instead of collapsing
+ * into the letters it happens to contain.
+ */
+const FORMAT_CHARS = /[\u200b\u200c\u200d\ufeff\u00ad\u034f\u180e]/g;
+
 /** The text with only the markers this file writes removed. */
 export function stripWritten(value) {
 	return String(value ?? "").replace(WRITTEN_MARK_ALL, "");
+}
+
+/** The text with every format character removed except the frame joiner. */
+export function stripMarkers(value) {
+	return String(value ?? "").replace(FORMAT_CHARS, "");
 }
 
 /**
@@ -91,6 +103,9 @@ export const SCRUB_ACTIONS = Object.freeze(["zw", "first", "soft", "cgj", "repla
 
 /** The keys a rule entry may carry: the shared head, then whatever the action needs beside it. */
 const RULE_KEYS = Object.freeze(["match", "action", "text", "delimiters", "select", "steps"]);
+
+/** The actions `field` accepts: the four that mark a match without rewriting it. */
+const FIELD_ACTIONS = Object.freeze(["zw", "first", "soft", "cgj"]);
 
 /** One payload inside the one frame: `U+2060 payload U+2060 U+200B`. */
 function framed(payload) {
@@ -1352,16 +1367,16 @@ function readRule(value, at, matches) {
  * The file, or the reason it is not one. A file with one bad rule is rejected whole: a table that
  * silently dropped what it could not read would rewrite text nobody asked it to rewrite.
  */
-export function parseScrub(text) {
+export function parseScrub(text, codes = []) {
 	let parsed;
 	try {
 		parsed = { data: JSON.parse(text) };
 	} catch (jsonError) {
-		parsed = parseYaml(text);
+		parsed = parseYamlText(text);
 		if (parsed.error) return { error: parsed.error };
 	}
 	try {
-		return readDocument(parsed.data);
+		return readDocument(parsed.data, codes);
 	} catch (error) {
 		// The one failure a document can cause at load is a pattern the runtime will not compile. It is
 		// reported as a rule-file error, without the pattern itself, so a huge literal does not turn a
@@ -1373,24 +1388,10 @@ export function parseScrub(text) {
 	}
 }
 
-function parseYaml(text) {
-	let YAML;
-	try {
-		YAML = createRequire(import.meta.url)("yaml");
-	} catch {
-		return { error: "invalid JSON, and the yaml package is not installed for a YAML file" };
-	}
-	try {
-		return { data: YAML.parse(text) };
-	} catch (error) {
-		return { error: `invalid YAML: ${String(error?.message ?? error).split("\n")[0]}` };
-	}
-}
-
-function readDocument(data) {
+function readDocument(data, codes) {
 	if (!data || typeof data !== "object" || Array.isArray(data)) return { error: "not an object" };
 	for (const key of Object.keys(data)) {
-		if (!["scope", "rules"].includes(key)) return { error: `${key} is not a scrub key (scope, rules)` };
+		if (!["scope", "rules", "field"].includes(key)) return { error: `${key} is not a scrub key (scope, rules, field)` };
 	}
 	// Only an absent key takes the default; a written `null` is rejected by the closed set below.
 	const scope = data.scope === undefined ? "system" : data.scope;
@@ -1400,6 +1401,17 @@ function readDocument(data) {
 	for (const [index, value] of data.rules.entries()) {
 		const read = readRule(value, `rule ${index + 1}`, rules);
 		if (read.error) return { error: read.error };
+	}
+	// `field` obfuscates the category codes the session's gate file declares, one rule per code, through
+	// the same reader as a written rule: a code this action cannot mark is a rejected file, not a rule
+	// that quietly never fires. The caller passes the codes in, so a field name is spelled once, in
+	// `gate.yml`, and this file never lists a table it does not own.
+	if (data.field !== undefined) {
+		if (!FIELD_ACTIONS.includes(data.field)) return { error: `field must be one of ${FIELD_ACTIONS.join(", ")}` };
+		for (const code of codes) {
+			const read = readRule({ match: code, action: data.field }, `field ${code}`, rules);
+			if (read.error) return { error: read.error };
+		}
 	}
 	const spec = build(scope, rules);
 	// `replace` keeps its original conservative validation: a text that contains a match would be rewritten
@@ -1448,9 +1460,11 @@ function readDocument(data) {
  * The file at `path`, read once per revision. The cache is keyed by the bytes, so an edited file is
  * picked up on the next request and an untouched one costs no parse.
  */
-export function loadScrub(path) {
-	const hit = cachedFile(path, "scrub", (text) => {
-		const parsed = parseScrub(text);
+export function loadScrub(path, codes = []) {
+	// The spec depends on the declared codes as well as on the bytes, so the code list is part of the
+	// revision key: a gate file that gained a category rebuilds the rules that obfuscate it.
+	const hit = cachedFile(path, `scrub\u0000${codes.join(" ")}`, (text) => {
+		const parsed = parseScrub(text, codes);
 		return parsed.error ? { error: `${basename(path)}: ${parsed.error}` } : { value: parsed.spec };
 	});
 	return hit.error ? { error: hit.error } : { spec: hit.value };

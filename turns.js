@@ -31,6 +31,19 @@ function firstLine(error) {
 	return text || "unreadable";
 }
 
+/**
+ * A YAML document as data. One reader for every file this package loads as YAML, so the yaml
+ * package is resolved from one place and a missing install reads the same everywhere.
+ */
+export function parseYamlText(text) {
+	if (!YAML) return { error: MISSING };
+	try {
+		return { data: YAML.parse(text) };
+	} catch (error) {
+		return { error: `invalid YAML: ${String(error?.message ?? error).split("\n")[0]}` };
+	}
+}
+
 export function cachedFile(path, kind, parse) {
 	const key = `${kind}\u0000${path}`;
 	let text;

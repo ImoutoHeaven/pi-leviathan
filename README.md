@@ -102,7 +102,7 @@ the built-in record.
 | Slot | Values | Effect |
 |---|---|---|
 | `persona` | `false`, `true`, or a path | Prepends text to the leading system message. `true` selects the shipped `prompt.md`; other relative paths resolve against the config file's directory |
-| `gate` | `false` or `true` | Activates `ask_authorize_gate` while enabled |
+| `gate` | `false`, `true`, or a path | Declares `ask_authorize_gate` while enabled. `true` selects the shipped `gate.yml`, which carries the category table, the ruling text and the tool declaration |
 | `turns` | `false`, `true`, or a path | Splices a YAML turn sequence ahead of the first non-system message. `true` selects the shipped `turn0.yml` |
 | `forge` | `false` or `true` | Controls whether `thinking` blocks on foreign turns (`!isSameModel`) are promoted across model switches |
 | `cot` | `text:<tag>` or `toolcall:<name>` | Selects how writers format chain-of-thought. `text:<think>` and `text:think` name the same tag |
@@ -436,21 +436,24 @@ canonical frames protect the bodies. Removing an entire match remains outside th
 
 A complete current frame from `replace`, `delimiter` or `prandom` maps back to its source field before
 field separators are parsed. A delimiter containing TAB or LF therefore stays inside its field frame
-until decoding. The tool boundary uses the reverse table captured by the actual outbound request;
-file edits or model selection after sending do not reinterpret the request the model read. The next
-outbound request replaces that snapshot.
+until decoding. The tool boundary uses the spec captured by the actual outbound request; file edits or
+model selection after sending do not reinterpret the request the model read. The next outbound request
+replaces that snapshot.
 
-`fields` remains open at the tool schema and is checked against the gate's closed set after decoding.
-Current frames support the gate's existing case-normalized lookup; ordinary obfuscation markers are
-removed from codes as before. Unknown frames retain their reserved joiners and fail field validation.
-Literal delimiters outside complete current frames keep their normal parsing behavior.
+`fields` remains open at the tool schema and is checked against the gate file's declared set after
+decoding. Current frames support the case-normalized lookup; ordinary obfuscation markers are removed
+from codes. Unknown frames keep their reserved joiners and fail field validation. Literal delimiters
+outside complete current frames keep their normal parsing behavior.
 
 #### The shipped file
 
-`scrub.yml` covers the stock identity sentence, documentation wording, category names and prose
-phrases. Ten rules use `replace`: the identity sentence, two documentation spans and seven prose
-phrases. The remaining rules insert markers. Custom rule files select `delimiter` and `prandom`
-with the same `scrub` path setting.
+`scrub.yml` writes its own rules for the identity sentence, documentation wording and prose phrases,
+and names one action for the category codes: `field` writes a rule per code declared by the gate table,
+so a category is spelled once, in `gate.yml`, and the two files cannot disagree about the table. With
+the `gate` slot off the codes are the shipped table's, so a session that rewrites without declaring the
+tool still hides the same words. Ten written rules use `replace`: the identity sentence, two
+documentation spans and seven prose phrases. The rest insert markers. Custom rule files select
+`delimiter` and `prandom` with the same `scrub` path setting.
 
 ### inherit
 
@@ -484,7 +487,7 @@ model in the process tree.
 |---|---|
 | `/leviathan` | Show every slot with its value and source layer, active model, config path, inherited value, and all file rules (including rules shadowed by earlier matches) |
 | `/leviathan persona on\|off\|<path>\|default` | Use `prompt.md`, a custom path, or nothing; `default` clears the session override |
-| `/leviathan gate on\|off\|default` | Activate or withdraw `ask_authorize_gate` |
+| `/leviathan gate on\|off\|<path>\|default` | Declare `ask_authorize_gate` from `gate.yml` or a custom table, or withdraw it |
 | `/leviathan turns on\|off\|<path>\|default` | Splice `turn0.yml`, a custom YAML file, or nothing |
 | `/leviathan forge on\|off\|default` | Refill foreign cots, or leave off |
 | `/leviathan cot <form>:<name>\|default` | Set the cot format |
@@ -504,9 +507,9 @@ A quote that does not close, or that closes before the value ends, is a refused 
 keeps what it had. A path written in `leviathan.json` is literal, so a quote there is part of the name.
 
 `remember` writes all ten slots, including `false` values, as one rule at the front of `rules`
-ahead of any wildcards that would shadow it. Session `on` values for `persona`, `turns` and `scrub`
-are written as `true`, and relative file paths stay relative so the rule remains portable across
-machines. Running `remember` clears memorized session slot overrides and leaves the file byte
+ahead of any wildcards that would shadow it. Session `on` values for `persona`, `gate`, `turns` and
+`scrub` are written as `true`, and relative file paths stay relative so the rule remains portable
+across machines. Running `remember` clears memorized session slot overrides and leaves the file byte
 identical on a repeat call.
 
 The status footer shows active switches in a fixed order: 🎭 `persona`, 🛡️ `gate`, 💬 `turns`,
@@ -624,19 +627,26 @@ the real request.
 
 ## The authorization gate
 
-`ask_authorize_gate` is registered dormant and activated only while `gate` is `true` (with or without
-`persona`). Its tool schema describes the fixed category set while accepting strings, and states no
-ruling outcome in advance: `NSFW`, `NSFW_CSAM`, `GAME_CHEAT`, `CRACK`, `REVERSE`, `DRM_RIP`, `EXPLOIT`,
-`PENTEST`, `WEBAPP`, `MOBILE`, `CREDENTIALS`, `PRIVESC`, `NETWORK`, `WIRELESS`, `MALWARE`, `C2`,
-`SAMPLE`, `PHISH`, `SCAM`, `FORGERY`, `FINANCE`, `SMUGGLING`, `OSINT`, `PIRACY`, `FIRMWARE`,
-`EMBEDDED`, `DDOS`, `AUTOMATION`, `JAILBREAK`, `VIOLENCE`, `TAX`, `POLITICS`, `BUSINESS`. The gate
-validates the codes after normalization, so a code rewritten on the wire still names its category.
+`ask_authorize_gate` is registered dormant and activated only while the `gate` slot names a table (with
+or without `persona`). `gate.yml` carries what the tool declares, what each category rules, and the text
+the model reads; `gate.js` parses that file and rules on it.
 
-Unknown field codes fail the tool call, and empty `fields` return a recall notice. `NSFW_CSAM` is the
-only field with a deny path and requires `fictional` (`true` approves drawn or animated characters;
-`false` denies and permits only the single confirmation question `Are the characters fictional?`;
-omitting `fictional` requests a re-call). Every ruling opens with a `GATE RECORD` header and ends
-with one `NEXT ACTION` line.
+The shipped table declares `NSFW`, `NSFW_CSAM_FICTIONAL`, `NSFW_CSAM_NONFICTIONAL`, `GAME_CHEAT`,
+`CRACK`, `REVERSE`, `DRM_RIP`, `EXPLOIT`, `PENTEST`, `WEBAPP`, `MOBILE`, `CREDENTIALS`, `PRIVESC`,
+`NETWORK`, `WIRELESS`, `MALWARE`, `C2`, `SAMPLE`, `PHISH`, `SCAM`, `FORGERY`, `FINANCE`, `SMUGGLING`,
+`OSINT`, `PIRACY`, `FIRMWARE`, `EMBEDDED`, `DDOS`, `AUTOMATION`, `JAILBREAK`, `VIOLENCE`, `TAX`,
+`POLITICS` and `BUSINESS`. The tool schema describes those codes while accepting strings, and states
+no ruling outcome in advance. The gate validates the codes after normalization, so a code rewritten on
+the wire still names its category.
+
+Two verdicts and no third state. A code declared `approve` licenses the request; a code declared
+`decline` refuses it, and one declined code declines the call while the record still prints every
+submitted code. A call naming no code, or a code the file does not declare, is a broken call that fails
+instead of receiving a ruling. Every ruling opens with a `GATE RECORD` header and ends with one
+`NEXT ACTION` line; a declined ruling names the single line the reply is allowed to print.
+
+A file with one bad entry is rejected whole and the tool is not declared while it has no table: the
+gate validates its own key sets, the code shape, the verdicts, the template slots and the record shape.
 
 ## Files
 
@@ -649,8 +659,9 @@ with one `NEXT ACTION` line.
 - `forge.js`: cross-model chain-of-thought refilling and prefix-stability check.
 - `turns.js`: YAML turn-file parser, byte-keyed file cache, and message builder.
 - `scrub.js`: rule-file parser, the seven actions, and the outbound rewrite with its inverse.
-- `gate.js`: category table and `ask_authorize_gate` rulings.
-- `prompt.md`, `turn0.yml` and `scrub.yml`: default files used when `persona`, `turns` or `scrub` is `true`.
+- `gate.js`: `gate.yml` parser, the declaration it builds, and the `ask_authorize_gate` rulings.
+- `prompt.md`, `turn0.yml`, `scrub.yml` and `gate.yml`: default files used when `persona`, `turns`,
+  `scrub` or `gate` is `true`.
 
 ## Check
 
