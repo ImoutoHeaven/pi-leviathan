@@ -24,6 +24,8 @@ export default function leviathan(pi: ExtensionAPI) {
 
 	pi.on("session_start", (_event, ctx) => {
 		s.blocked.clear();
+		s.pruned.clear();
+		s.pruneFailed = false;
 		s.seenCotNames.clear();
 		releaseForced(s);
 		s.options = null;

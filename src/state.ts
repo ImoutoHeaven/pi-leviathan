@@ -12,6 +12,7 @@ const GLYPHS = Object.freeze({
 	scrub: "\u{1FA92}",
 	cotprompt: "\u{1F4D0}",
 	hoist: "\u{1F9F1}",
+	prune: "\u2702\uFE0F",
 });
 
 const PROCESS_ANSWER = Symbol.for("pi-leviathan.process-answer");
@@ -38,6 +39,8 @@ export type Decision = {
 	hoist: HoistMode;
 	scrubSpec: string | false;
 	scrub: any | null;
+	pruneSpec: string | false;
+	prune: any | null;
 	cot: string;
 	cotNames: string[];
 	cotForm: CotForm;
@@ -46,6 +49,7 @@ export type Decision = {
 	turnsError: string | null;
 	scrubError: string | null;
 	gateError: string | null;
+	pruneError: string | null;
 	turnsPath: string | null;
 	promptPath: string | null;
 	sources: Record<string, string>;
@@ -65,6 +69,7 @@ export type Settings = {
 	turns?: string | false;
 	forge?: boolean;
 	scrub?: string | false;
+	prune?: string | false;
 	cot?: string;
 	inherit?: string;
 };
@@ -91,6 +96,8 @@ export type State = {
 	gateDigest: string | null;
 	reported: Set<string>;
 	blocked: Set<string>;
+	pruned: Set<string>;
+	pruneFailed: boolean;
 	cotTools: Set<string>;
 	seenCotNames: Set<string>;
 	options: any;
@@ -107,6 +114,8 @@ export function createState(api: ExtensionAPI): State {
 		gateDigest: null,
 		reported: new Set(),
 		blocked: new Set(),
+		pruned: new Set(),
+		pruneFailed: false,
 		cotTools: new Set(),
 		seenCotNames: new Set(),
 		options: null,
@@ -158,15 +167,18 @@ export function slotValue(current: Decision, slot: string) {
 	if (slot === "turns") return current.turnsSpec;
 	if (slot === "scrub") return current.scrubSpec;
 	if (slot === "gate") return current.gateSpec;
+	if (slot === "prune") return current.pruneSpec;
 	return current[slot as keyof Decision];
 }
 
-export function footerState(current: Decision, delivery: State["delivery"]) {
+export function footerState(current: Decision, delivery: State["delivery"], pruneFailed = false) {
 	const on = SWITCHES.filter((slot) => slotValue(current, slot) !== false);
 	const lost =
 		Boolean(current.turnsError) ||
 		Boolean(current.scrubError) ||
 		Boolean(current.gateError) ||
+		Boolean(current.pruneError) ||
+		Boolean(current.prune && pruneFailed) ||
 		(current.persona !== false && !current.text) ||
 		Boolean(
 			delivery &&
@@ -184,7 +196,7 @@ export function footerState(current: Decision, delivery: State["delivery"]) {
 
 export function updateStatus(s: State, ctx: any, current: Decision) {
 	try {
-		ctx?.ui?.setStatus?.("leviathan", footerState(current, s.delivery));
+		ctx?.ui?.setStatus?.("leviathan", footerState(current, s.delivery, s.pruneFailed));
 	} catch {
 		// Headless sessions may omit status rendering.
 	}

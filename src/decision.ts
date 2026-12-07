@@ -10,12 +10,14 @@ import {
 	loadConfig,
 	PACKAGE_DIR,
 	promptPath,
+	prunePath,
 	resolve,
 	RULES_DIR,
 	scrubPath,
 	turnsPath,
 } from "./config.js";
 import { loadGate } from "./gate.js";
+import { loadPrune } from "./prune.js";
 import { loadScrub, scrubText } from "./scrub.js";
 import { report, resolveSessionOverride, type Decision, type State, type TurnSpec } from "./state.ts";
 import { loadTurns } from "./turns.js";
@@ -46,6 +48,7 @@ export function buildDecision(s: State, ctx: any): Decision {
 	const turnsSpec = typeof record.turns === "string" ? turnsPath(config, record.turns) : null;
 	const scrubSpec = typeof record.scrub === "string" ? scrubPath(config, record.scrub) : null;
 	const gateSpec = typeof record.gate === "string" ? gatePath(config, record.gate) : null;
+	const pruneSpec = typeof record.prune === "string" ? prunePath(config, record.prune) : null;
 	const text = personaSpec ? readPrompt(s, personaSpec, ctx) ?? null : null;
 
 	let turns: TurnSpec[] | null = null;
@@ -79,6 +82,16 @@ export function buildDecision(s: State, ctx: any): Decision {
 		} else scrub = file.spec ?? null;
 	}
 
+	let prune: ReturnType<typeof loadPrune>["spec"] | null = null;
+	let pruneError: string | null = null;
+	if (pruneSpec) {
+		const file = loadPrune(pruneSpec);
+		if (file.error) {
+			pruneError = file.error;
+			report(s, ctx, file.error, "warning");
+		} else prune = file.spec ?? null;
+	}
+
 	const cotForm = cotSpec(record.cot) ?? { form: "text", name: "think" };
 	s.seenCotNames.add(cotForm.name);
 
@@ -95,6 +108,8 @@ export function buildDecision(s: State, ctx: any): Decision {
 		hoist: record.hoist === "before" || record.hoist === "after" ? record.hoist : record.hoist === true,
 		scrubSpec: scrubSpec ?? false,
 		scrub,
+		pruneSpec: pruneSpec ?? false,
+		prune,
 		cot: record.cot,
 		cotNames: [...new Set([...cotNames(configCots(config), record.cot), ...s.seenCotNames, ...s.cotTools])],
 		cotForm,
@@ -103,6 +118,7 @@ export function buildDecision(s: State, ctx: any): Decision {
 		turnsError,
 		scrubError,
 		gateError,
+		pruneError,
 		turnsPath: turnsSpec,
 		promptPath: personaSpec,
 		sources: record.sources,

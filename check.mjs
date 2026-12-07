@@ -8,7 +8,8 @@ import { homedir, tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import def from "./index.ts";
 import { authorizeGate, GATE_TOOL, loadGate, normalizeFields, parseGate } from "./src/gate.js";
-import { configCots, configPath, cotNames, cotSpec, DEFAULT_COT, DEFAULT_GATE, DEFAULT_PROMPT, DEFAULT_SCRUB, DEFAULT_TURNS, emptyConfig, emptyRecord, gatePath, globMatch, loadConfig, parseConfig, promptPath, RESERVED_COT_NAMES, resolve as resolveMode, RULES_DIR, scrubPath, sessionSettings, settingFromCommand, SETTINGS_KEYS, SLOTS, SWITCHES, turnsPath } from "./src/config.js";
+import { configCots, configPath, cotNames, cotSpec, DEFAULT_COT, DEFAULT_GATE, DEFAULT_PROMPT, DEFAULT_PRUNE, DEFAULT_SCRUB, DEFAULT_TURNS, emptyConfig, emptyRecord, gatePath, globMatch, loadConfig, parseConfig, promptPath, prunePath, RESERVED_COT_NAMES, resolve as resolveMode, RULES_DIR, scrubPath, sessionSettings, settingFromCommand, SETTINGS_KEYS, SLOTS, SWITCHES, turnsPath } from "./src/config.js";
+import { loadPrune, parsePrune, shouldPrune } from "./src/prune.js";
 import { applies, decode, encode, ENV_NAME, isModelKey, modelKey, modelLabel, publish } from "./src/channel.js";
 import { loadTurns, parseTurns, toMessages } from "./src/turns.js";
 import { forgeHistory, forgeOne, isSameModel, ownCot, prefixStable } from "./src/forge.js";
@@ -243,14 +244,14 @@ assert.equal(globMatch("glm-5.3", "glm-5x3"), false);
 	assert.equal(bare.config.inherit, "keyed");
 	assert.equal(bare.config.dir, "/cfg");
 	assert.deepEqual(emptyConfig("/cfg").default, {}, "and neither does the empty config");
-	assert.deepEqual(emptyRecord(), { persona: false, gate: false, turns: false, forge: false, cot: "text:think", transcribe: false, beat: false, scrub: false, cotprompt: false, hoist: false });
+	assert.deepEqual(emptyRecord(), { persona: false, gate: false, turns: false, forge: false, cot: "text:think", transcribe: false, beat: false, scrub: false, cotprompt: false, hoist: false, prune: false });
 	const resolved = resolveMode(bare.config, { provider: "any", id: "model" });
 	assert.deepEqual(
-		{ persona: resolved.persona, gate: resolved.gate, turns: resolved.turns, forge: resolved.forge, cot: resolved.cot, transcribe: resolved.transcribe, beat: resolved.beat, scrub: resolved.scrub, cotprompt: resolved.cotprompt, hoist: resolved.hoist },
+		{ persona: resolved.persona, gate: resolved.gate, turns: resolved.turns, forge: resolved.forge, cot: resolved.cot, transcribe: resolved.transcribe, beat: resolved.beat, scrub: resolved.scrub, cotprompt: resolved.cotprompt, hoist: resolved.hoist, prune: resolved.prune },
 		emptyRecord(),
 		"every slot falls through to the built-in record",
 	);
-	assert.deepEqual(resolved.sources, { persona: "builtin", gate: "builtin", turns: "builtin", forge: "builtin", cot: "builtin", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin", hoist: "builtin" });
+	assert.deepEqual(resolved.sources, { persona: "builtin", gate: "builtin", turns: "builtin", forge: "builtin", cot: "builtin", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin", hoist: "builtin", prune: "builtin" });
 	assert.equal(resolved.ruleIndex, -1);
 }
 
@@ -272,11 +273,11 @@ assert.equal(globMatch("glm-5.3", "glm-5x3"), false);
 	assert.equal(config.error, undefined);
 	const one = resolveMode(config, { provider: "a", id: "one" });
 	assert.deepEqual(
-		{ persona: one.persona, gate: one.gate, turns: one.turns, forge: one.forge, cot: one.cot, transcribe: one.transcribe, beat: one.beat, scrub: one.scrub, cotprompt: one.cotprompt, hoist: one.hoist },
-		{ persona: DEFAULT_PROMPT, gate: DEFAULT_GATE, turns: false, forge: false, cot: "text:think", transcribe: false, beat: false, scrub: false, cotprompt: false, hoist: false },
+		{ persona: one.persona, gate: one.gate, turns: one.turns, forge: one.forge, cot: one.cot, transcribe: one.transcribe, beat: one.beat, scrub: one.scrub, cotprompt: one.cotprompt, hoist: one.hoist, prune: one.prune },
+		{ persona: DEFAULT_PROMPT, gate: DEFAULT_GATE, turns: false, forge: false, cot: "text:think", transcribe: false, beat: false, scrub: false, cotprompt: false, hoist: false, prune: false },
 		"a rule that names gate leaves the other six to the layers below it",
 	);
-	assert.deepEqual(one.sources, { persona: "default", gate: "rule", turns: "builtin", forge: "builtin", cot: "default", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin", hoist: "builtin" });
+	assert.deepEqual(one.sources, { persona: "default", gate: "rule", turns: "builtin", forge: "builtin", cot: "default", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin", hoist: "builtin", prune: "builtin" });
 
 	const two = resolveMode(config, { provider: "a", id: "two" });
 	assert.deepEqual(
@@ -284,7 +285,7 @@ assert.equal(globMatch("glm-5.3", "glm-5x3"), false);
 		{ persona: DEFAULT_PROMPT, gate: false, turns: DEFAULT_TURNS, forge: true },
 		"a rule that names turns and forge leaves persona and gate alone",
 	);
-	assert.deepEqual(two.sources, { persona: "default", gate: "builtin", turns: "rule", forge: "rule", cot: "default", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin", hoist: "builtin" });
+	assert.deepEqual(two.sources, { persona: "default", gate: "builtin", turns: "rule", forge: "rule", cot: "default", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin", hoist: "builtin", prune: "builtin" });
 
 	const three = resolveMode(config, { provider: "a", id: "three" });
 	assert.equal(three.persona, false, "a rule turns a slot off that the file turned on");
@@ -307,7 +308,7 @@ assert.equal(globMatch("glm-5.3", "glm-5x3"), false);
 		"/cfg",
 	).config;
 	const x = resolveMode(moved, { provider: "a", id: "x" });
-	assert.deepEqual({ ...x.sources }, { persona: "default", gate: "rule", turns: "default", forge: "default", cot: "builtin", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin", hoist: "builtin" });
+	assert.deepEqual({ ...x.sources }, { persona: "default", gate: "rule", turns: "default", forge: "default", cot: "builtin", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin", hoist: "builtin", prune: "builtin" });
 	assert.equal(x.gate, false);
 }
 console.log("ok record resolution");
@@ -2015,6 +2016,7 @@ console.log("ok a text block before the fence is not the fence's");
 			"src/gate.js",
 			"src/hoist.js",
 			"src/pipeline.ts",
+			"src/prune.js",
 			"src/scrub-align.js",
 			"src/scrub-codec.js",
 			"src/scrub-generated.js",
@@ -3447,7 +3449,7 @@ console.log("ok remember refuses a file it cannot read whole");
 	const write = (data) => writeFileSync(configFile, JSON.stringify(data, null, "\t"));
 	const read = () => JSON.parse(readFileSync(configFile, "utf8"));
 	const resolved = () => resolveMode(parseConfig(readFileSync(configFile, "utf8"), tempDir).config, LEVIATHAN);
-	const slots = (rule) => ({ persona: rule.persona, gate: rule.gate, turns: rule.turns, forge: rule.forge, cot: rule.cot, transcribe: rule.transcribe, beat: rule.beat, scrub: rule.scrub, cotprompt: rule.cotprompt, hoist: rule.hoist });
+	const slots = (rule) => ({ persona: rule.persona, gate: rule.gate, turns: rule.turns, forge: rule.forge, cot: rule.cot, transcribe: rule.transcribe, beat: rule.beat, scrub: rule.scrub, cotprompt: rule.cotprompt, hoist: rule.hoist, prune: rule.prune });
 
 	// A wildcard in force: the exact rule takes its values and moves in front of it.
 	const custom = join(tempDir, "custom.md");
@@ -3463,7 +3465,7 @@ console.log("ok remember refuses a file it cannot read whole");
 	assert.equal(data.rules.length, 2, "the exact rule mounts in front of the wildcard, which is kept");
 	assert.equal(data.rules[0].provider, "CLIProxy-Chat", "the rule is written for the live model, literally");
 	assert.equal(data.rules[0].model, "deepseek-flash", "and never with a pattern");
-	assert.deepEqual(slots(data.rules[0]), { persona: custom, gate: true, turns: false, forge: true, cot: "text:reasoning", transcribe: false, beat: false, scrub: false, cotprompt: false, hoist: false });
+	assert.deepEqual(slots(data.rules[0]), { persona: custom, gate: true, turns: false, forge: true, cot: "text:reasoning", transcribe: false, beat: false, scrub: false, cotprompt: false, hoist: false, prune: false });
 	assert.equal(data.default.persona, false, "the file's default is left alone");
 	assert.equal(resolved().ruleIndex, 0, "and the model now resolves through the new rule");
 
@@ -3495,7 +3497,7 @@ console.log("ok remember refuses a file it cannot read whole");
 	await command.handler("transcribe strict", ctx);
 	await command.handler("remember", ctx);
 	data = read();
-	assert.deepEqual(slots(data.rules[0]), { persona: true, gate: true, turns: true, forge: true, cot: "text:reasoning", transcribe: "strict", beat: false, scrub: false, cotprompt: false, hoist: false }, "session on values normalize to portable true and strict persists");
+	assert.deepEqual(slots(data.rules[0]), { persona: true, gate: true, turns: true, forge: true, cot: "text:reasoning", transcribe: "strict", beat: false, scrub: false, cotprompt: false, hoist: false, prune: false }, "session on values normalize to portable true and strict persists");
 	assert.equal(ENV_NAME in process.env, false, "empty session override is cleared from env after remember (#15)");
 
 	// A slot that named the shipped file keeps saying `true` rather than the path it resolved to.
@@ -3512,7 +3514,7 @@ console.log("ok remember refuses a file it cannot read whole");
 	await command.handler("remember", ctx);
 	data = read();
 	assert.equal(data.rules.length, 2, "a rule is added in front of the one that did not match");
-	assert.deepEqual(slots(data.rules[0]), { persona: false, gate: false, turns: false, forge: false, cot: "text:think", transcribe: false, beat: false, scrub: false, cotprompt: false, hoist: false });
+	assert.deepEqual(slots(data.rules[0]), { persona: false, gate: false, turns: false, forge: false, cot: "text:think", transcribe: false, beat: false, scrub: false, cotprompt: false, hoist: false, prune: false });
 	assert.equal(data.rules[1].persona, true, "and the rule that did not match is untouched");
 
 	writeConfig([{ provider: "CLIProxy-Chat", model: "deepseek-*", persona: true, gate: true, forge: true }]);
@@ -3700,7 +3702,7 @@ console.log("ok remember refuses a broken file");
 	await command.handler("reset", { model: LEVIATHAN, ui: u });
 	assert.equal(
 		u.notes.at(-1)[1],
-		"leviathan reset (config: persona off, gate off, turns off, forge off, cot text:think, transcribe off, beat off, scrub off, cotprompt off, hoist off)",
+		"leviathan reset (config: persona off, gate off, turns off, forge off, cot text:think, transcribe off, beat off, scrub off, cotprompt off, hoist off, prune off)",
 		"a model no rule names gets the built-in record",
 	);
 	writeConfig([{ provider: "CLIProxy-Chat", model: "deepseek-*", persona: true, gate: true, forge: true }]);
@@ -5329,8 +5331,10 @@ console.log("ok gate");
 	assert.equal(turnsBlocks, 1, "README carries one valid turns yaml example");
 	assert.equal((readme.match(/^## The fabricated conversation$/gm) || []).length, 1, "section heading appears once");
 	assert.ok(readme.includes("Leviathan \u{1F3AD}"), "the footer's glyphs are documented");
-	assert.ok(readme.includes("/leviathan hoist on\\|off\\|before\\|after\\|default"), "the newest slot has a command row");
+	assert.ok(readme.includes("/leviathan hoist on\\|off\\|before\\|after\\|default"), "the hoist slot has a command row");
 	assert.ok(readme.includes("\u{1F9F1} `hoist`"), "and a glyph in the footer list");
+	assert.ok(readme.includes("/leviathan prune on\\|off\\|<path>\\|default"), "the prune slot has a command row");
+	assert.ok(readme.includes("\u2702\uFE0F `prune`"), "and prune has a glyph in the footer list");
 }
 console.log("ok example config");
 
@@ -9369,5 +9373,186 @@ console.log("ok hoist promotes a late leading system message");
 	await command.handler("reset", { model: LEVIATHAN, ui: ui() });
 }
 console.log("ok audit regressions");
+
+// ---------------------------------------------------------------------------
+// prune: orthogonal tool loadout withdrawal & reversible restoration
+// ---------------------------------------------------------------------------
+{
+	// Shipped rules/prune.yml parses cleanly as an empty rule set.
+	const shipped = loadPrune(join(RULES_DIR, DEFAULT_PRUNE));
+	assert.equal(shipped.error, undefined, `shipped ${DEFAULT_PRUNE} parses: ${shipped.error}`);
+	assert.deepEqual([...shipped.spec.rules], [], "shipped prune.yml starts empty");
+	assert.equal(prunePath({ dir: "/cfg" }, DEFAULT_PRUNE), join(RULES_DIR, DEFAULT_PRUNE));
+	assert.equal(prunePath({ dir: "/cfg" }, "custom-prune.yml"), join("/cfg", "custom-prune.yml"));
+
+	// Validation rejects malformed files whole.
+	for (const [label, body, pattern] of [
+		["non-object", "[]", /not an object/],
+		["unknown key", JSON.stringify({ rules: [], extra: true }), /not a prune key/],
+		["non-array rules", JSON.stringify({ rules: "*" }), /rules must be an array/],
+		["empty pattern", JSON.stringify({ rules: [""] }), /without leading or trailing whitespace/],
+		["leading space", JSON.stringify({ rules: [" mcp__*"] }), /without leading or trailing whitespace/],
+		["trailing space", JSON.stringify({ rules: ["mcp__* "] }), /without leading or trailing whitespace/],
+		["non-string pattern", JSON.stringify({ rules: [42] }), /without leading or trailing whitespace/],
+		["bare bang", JSON.stringify({ rules: ["!"] }), /negated pattern/],
+		["space after bang", JSON.stringify({ rules: ["! mcp__*"] }), /negated pattern/],
+		["control newline", JSON.stringify({ rules: ["mcp__\n*"] }), /control character/],
+		["control nul", JSON.stringify({ rules: ["mcp__\u0000*"] }), /control character/],
+		["unpaired surrogate", JSON.stringify({ rules: ["mcp__\ud800"] }), /well-formed/],
+	]) {
+		const bad = parsePrune(body);
+		assert.match(bad.error ?? "", pattern, `prune rejects ${label}`);
+	}
+
+	// Last-match-wins matching, case-insensitivity, consecutive wildcards, and literal metacharacters.
+	const keepFastexec = parsePrune("rules:\n  - \"*\"\n  - \"!mcp__fastexec_*\"\n").spec;
+	assert.equal(shouldPrune("read", keepFastexec), true);
+	assert.equal(shouldPrune("mcp__github__search", keepFastexec), true);
+	assert.equal(shouldPrune("mcp__fastexec_exec", keepFastexec), false);
+	assert.equal(shouldPrune("MCP__FASTEXEC_READ", keepFastexec), false, "matching is case-insensitive");
+
+	const layered = parsePrune(JSON.stringify({ rules: ["*", "!mcp__***", "mcp__bad.v1+*", "!mcp__bad.v1+ok"] })).spec;
+	assert.equal(shouldPrune("bash", layered), true);
+	assert.equal(shouldPrune("mcp__good__run", layered), false);
+	assert.equal(shouldPrune("mcp__bad.v1+drop", layered), true);
+	assert.equal(shouldPrune("mcp__badXv1+drop", layered), false, "dot is literal, not regex wildcard");
+	assert.equal(shouldPrune("mcp__bad.v1+ok", layered), false, "later negation re-keeps");
+	assert.equal(shouldPrune("", layered), false);
+	assert.equal(shouldPrune("read", null), false);
+
+	// Integration: isolated Pi host mock verifying pruning, order-preserving restore, managed-tool
+	// immunity, user-disabled preservation, dynamic host unload, atomic rule switch, idempotence,
+	// refused withdrawal `!`, bad-file recovery, and session_start isolation.
+	const makeHost = (allInitial, activeInitial, { rejectPrune = new Set(), throwOnWrite = false } = {}) => {
+		let all = allInitial.slice();
+		let active = activeInitial.slice();
+		let writes = 0;
+		const events = new Map();
+		const cmds = new Map();
+		const api = {
+			on: (name, fn) => events.set(name, fn),
+			registerTool: (def) => {
+				if (!all.includes(def.name)) all.push(def.name);
+			},
+			registerCommand: (name, cmd) => cmds.set(name, cmd),
+			getActiveTools: () => active.slice(),
+			getAllTools: () => all.map((name) => ({ name })),
+			setActiveTools: (next) => {
+				writes++;
+				if (throwOnWrite) throw new Error("loadout locked");
+				const nextSet = new Set(next);
+				const kept = active.filter((name) => rejectPrune.has(name) && !nextSet.has(name));
+				active = [...next, ...kept];
+			},
+		};
+		def(api);
+		return {
+			api,
+			events,
+			cmd: cmds.get("leviathan"),
+			getActive: () => active.slice(),
+			setAll: (nextAll) => {
+				all = nextAll.slice();
+				active = active.filter((name) => all.includes(name));
+			},
+			getWrites: () => writes,
+			resetWrites: () => {
+				writes = 0;
+			},
+		};
+	};
+
+	const pruneMcpFile = join(tempDir, "prune-mcp.yml");
+	writeFileSync(pruneMcpFile, "rules:\n  - mcp__*\n");
+	const pruneKeepFastexecFile = join(tempDir, "prune-keep-fastexec.yml");
+	writeFileSync(pruneKeepFastexecFile, "rules:\n  - \"*\"\n  - \"!mcp__fastexec_*\"\n");
+	const pruneRwFile = join(tempDir, "prune-rw.yml");
+	writeFileSync(pruneRwFile, "rules:\n  - read\n  - write\n");
+	const pruneBadFile = join(tempDir, "prune-bad.yml");
+	writeFileSync(pruneBadFile, "rules:\n  - \"!\"\n");
+
+	const M_A = { provider: "CLIProxy-Chat", api: "custom-api", id: "model-prune-a" };
+	const M_B = { provider: "CLIProxy-Chat", api: "custom-api", id: "model-prune-b" };
+	writeConfig([
+		{ provider: M_A.provider, model: M_A.id, gate: true, cot: "toolcall:think", forge: true, prune: pruneKeepFastexecFile },
+		{ provider: M_B.provider, model: M_B.id, prune: false },
+	]);
+
+	// `grep` is registered in `all` but manually disabled by user (not in `active`).
+	const host = makeHost(
+		["read", "write", "edit", "bash", "grep", "mcp__fastexec_exec", "mcp__github_search"],
+		["read", "write", "edit", "bash", "mcp__fastexec_exec", "mcp__github_search"],
+	);
+	const uP = ui();
+	host.events.get("session_start")({}, { model: M_A, ui: uP });
+	assert.deepEqual(
+		host.getActive(),
+		["mcp__fastexec_exec", GATE_TOOL, "think"],
+		"prune withdraws all non-managed tools except !mcp__fastexec_*, keeping gate and cot tool intact",
+	);
+	assert.ok(lastStatus(uP).includes("\u2702\uFE0F"), "footer shows prune glyph");
+	assert.equal(lastStatus(uP).endsWith("!"), false, "no error bang when pruning succeeded");
+
+	// Steady turns are strictly idempotent (zero setActiveTools writes).
+	host.resetWrites();
+	host.events.get("before_agent_start")({ systemPromptOptions: { sections: {} } }, { model: M_A, ui: uP });
+	host.events.get("before_agent_start")({ systemPromptOptions: { sections: {} } }, { model: M_A, ui: uP });
+	assert.equal(host.getWrites(), 0, "steady turns issue zero setActiveTools writes");
+
+	// Mid-session model switch to M_B (prune: false) restores pruned tools in exact original order
+	// without resurrecting user-disabled `grep`.
+	host.events.get("model_select")({}, { model: M_B, ui: uP });
+	assert.deepEqual(
+		host.getActive(),
+		["read", "write", "edit", "bash", "mcp__fastexec_exec", "mcp__github_search"],
+		"switching to a non-pruning model restores original order and keeps user-disabled grep off",
+	);
+
+	// Atomic mid-session rule switch via /leviathan prune: rule A -> rule B in one setActiveTools call.
+	await host.cmd.handler(`prune ${pruneMcpFile}`, { model: M_B, ui: uP });
+	assert.deepEqual(host.getActive(), ["read", "write", "edit", "bash"], "mcp__* tools pruned");
+	host.resetWrites();
+	await host.cmd.handler(`prune ${pruneRwFile}`, { model: M_B, ui: uP });
+	assert.equal(host.getWrites(), 1, "switching prune rules performs one atomic setActiveTools call");
+	assert.deepEqual(
+		host.getActive(),
+		["edit", "bash", "mcp__fastexec_exec", "mcp__github_search"],
+		"atomic switch restores mcp__* and withdraws read/write in original declaration order",
+	);
+
+	// Dynamic host unload: if host unloads `write` while pruned, turning prune off does not resurrect it.
+	host.setAll(["read", "edit", "bash", "grep", "mcp__fastexec_exec", "mcp__github_search"]);
+	await host.cmd.handler("prune off", { model: M_B, ui: uP });
+	assert.deepEqual(
+		host.getActive(),
+		["read", "edit", "bash", "mcp__fastexec_exec", "mcp__github_search"],
+		"unloaded tool is not resurrected on restore",
+	);
+
+	// Malformed prune file restores previously pruned tools and marks `!` in footer.
+	await host.cmd.handler(`prune ${pruneMcpFile}`, { model: M_B, ui: uP });
+	assert.deepEqual(host.getActive(), ["read", "edit", "bash"]);
+	await host.cmd.handler(`prune ${pruneBadFile}`, { model: M_B, ui: uP });
+	assert.deepEqual(
+		host.getActive(),
+		["read", "edit", "bash", "mcp__fastexec_exec", "mcp__github_search"],
+		"bad prune file falls back by restoring previously pruned tools",
+	);
+	assert.equal(lastStatus(uP).endsWith("!"), true, "bad prune file lights ! in footer");
+	await host.cmd.handler("reset", { model: M_B, ui: uP });
+
+	// Refused withdrawal lights `!` in footer and reports once.
+	const stubbornHost = makeHost(["read", "bash"], ["read", "bash"], { rejectPrune: new Set(["read"]) });
+	const uStubborn = ui();
+	writeConfig([{ provider: M_B.provider, model: M_B.id, prune: pruneRwFile }]);
+	stubbornHost.events.get("session_start")({}, { model: M_B, ui: uStubborn });
+	assert.deepEqual(stubbornHost.getActive(), ["bash", "read"], "host kept refused tool");
+	assert.equal(lastStatus(uStubborn).endsWith("!"), true, "refused prune lights ! in footer");
+	assert.ok(uStubborn.notes.some(([, m]) => /read could not be pruned/.test(m)), "refused prune is reported");
+
+	writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, persona: true }]);
+	await commands.get("leviathan").handler("reset", { model: LEVIATHAN, ui: ui() });
+}
+console.log("ok prune");
 
 console.log("ok all");

@@ -1,5 +1,6 @@
 import { COT_ACK } from "./cot.js";
 import { authorizeGate, GATE_TOOL, gateDeclaration, loadGate, normalizeFields } from "./gate.js";
+import { shouldPrune } from "./prune.js";
 import { stripScrub } from "./scrub.js";
 import { report, type Decision, type State, type TurnSpec } from "./state.ts";
 
@@ -7,6 +8,21 @@ export function readActiveTools(s: State): string[] | undefined {
 	try {
 		const got = s.api.getActiveTools?.();
 		return Array.isArray(got) ? got : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function readAllToolNames(s: State): string[] | undefined {
+	try {
+		const all = s.api.getAllTools?.();
+		if (!Array.isArray(all)) return undefined;
+		const names: string[] = [];
+		for (const tool of all) {
+			const name = typeof tool === "string" ? tool : tool?.name;
+			if (typeof name === "string" && name.length > 0) names.push(name);
+		}
+		return names;
 	} catch {
 		return undefined;
 	}
@@ -127,14 +143,59 @@ function ensureCotTool(s: State, ctx: any, name: string) {
 	}
 }
 
-function syncTools(s: State, ctx: any, want: string[]) {
+function syncTools(s: State, ctx: any, want: string[], pruneSpec: Decision["prune"]) {
 	const active = readActiveTools(s);
-	if (active === undefined) return;
+	if (active === undefined) {
+		s.pruneFailed = false;
+		return;
+	}
+	const allNames = readAllToolNames(s);
 	const desired = want.filter((name) => !s.blocked.has(name));
 	const managed = new Set([GATE_TOOL, ...s.cotTools]);
-	const next = active.filter((name) => !managed.has(name) || desired.includes(name));
+	const activeSet = new Set(active);
+	const allSet = allNames ? new Set(allNames) : null;
+
+	for (const name of [...s.pruned]) {
+		if (managed.has(name) || activeSet.has(name) || (allSet && !allSet.has(name))) {
+			s.pruned.delete(name);
+		}
+	}
+
+	const withdraw = pruneSpec ? active.filter((name) => !managed.has(name) && shouldPrune(name, pruneSpec)) : [];
+	const withdrawSet = new Set(withdraw);
+	const restore = [...s.pruned].filter((name) => !shouldPrune(name, pruneSpec));
+
+	const next = active.filter((name) => (managed.has(name) ? desired.includes(name) : !withdrawSet.has(name)));
+	if (restore.length > 0) {
+		if (allNames) {
+			const rank = new Map(allNames.map((name, index) => [name, index]));
+			const ordered = restore
+				.slice()
+				.sort((a, b) => (rank.get(a) ?? Number.MAX_SAFE_INTEGER) - (rank.get(b) ?? Number.MAX_SAFE_INTEGER));
+			for (const name of ordered) {
+				const targetRank = rank.get(name) ?? Number.MAX_SAFE_INTEGER;
+				const insertAt = next.findIndex(
+					(existing) => !managed.has(existing) && (rank.get(existing) ?? Number.MAX_SAFE_INTEGER) > targetRank,
+				);
+				if (insertAt >= 0) {
+					next.splice(insertAt, 0, name);
+				} else {
+					const firstManaged = next.findIndex((existing) => managed.has(existing));
+					if (firstManaged >= 0) next.splice(firstManaged, 0, name);
+					else next.push(name);
+				}
+			}
+		} else {
+			const firstManaged = next.findIndex((existing) => managed.has(existing));
+			if (firstManaged >= 0) next.splice(firstManaged, 0, ...restore);
+			else next.push(...restore);
+		}
+	}
 	for (const name of desired) if (!next.includes(name)) next.push(name);
-	if (next.length === active.length && next.every((name, index) => name === active[index])) return;
+	if (next.length === active.length && next.every((name, index) => name === active[index])) {
+		s.pruneFailed = false;
+		return;
+	}
 
 	let failure: string | null = null;
 	try {
@@ -145,14 +206,26 @@ function syncTools(s: State, ctx: any, want: string[]) {
 	const now = readActiveTools(s);
 	if (now === undefined) {
 		if (failure) {
-			const added = desired.filter((name) => !active.includes(name));
-			const removed = active.filter((name) => !next.includes(name));
+			const added = desired.filter((name) => !activeSet.has(name));
+			const removed = active.filter((name) => managed.has(name) && !next.includes(name));
 			if (added.length > 0) report(s, ctx, `${added.join(", ")} could not be activated: ${failure}`, "warning");
 			if (removed.length > 0) report(s, ctx, `${removed.join(", ")} could not be withdrawn: ${failure}`, "warning");
+			if (withdraw.length > 0) report(s, ctx, `${withdraw.join(", ")} could not be pruned: ${failure}`, "warning");
+			if (restore.length > 0) report(s, ctx, `${restore.join(", ")} could not be restored: ${failure}`, "warning");
+			s.pruneFailed = withdraw.length > 0;
+		} else {
+			for (const name of withdraw) s.pruned.add(name);
+			for (const name of restore) s.pruned.delete(name);
+			s.pruneFailed = false;
 		}
 		return;
 	}
-	const missing = desired.filter((name) => !now.includes(name));
+
+	const nowSet = new Set(now);
+	for (const name of withdraw) if (!nowSet.has(name)) s.pruned.add(name);
+	for (const name of restore) if (nowSet.has(name)) s.pruned.delete(name);
+
+	const missing = desired.filter((name) => !nowSet.has(name));
 	for (const name of missing) s.blocked.add(name);
 	if (missing.length > 0) {
 		report(
@@ -164,9 +237,18 @@ function syncTools(s: State, ctx: any, want: string[]) {
 			"warning",
 		);
 	}
-	const kept = active.filter((name) => !next.includes(name) && now.includes(name));
+	const kept = active.filter((name) => managed.has(name) && !next.includes(name) && nowSet.has(name));
 	if (kept.length > 0) {
 		report(s, ctx, `${kept.join(", ")} could not be withdrawn: ${failure ?? "the host kept them"}`, "warning");
+	}
+	const keptPruned = withdraw.filter((name) => nowSet.has(name));
+	s.pruneFailed = keptPruned.length > 0;
+	if (keptPruned.length > 0) {
+		report(s, ctx, `${keptPruned.join(", ")} could not be pruned: ${failure ?? "the host kept them"}`, "warning");
+	}
+	const unrestored = restore.filter((name) => !nowSet.has(name));
+	if (unrestored.length > 0) {
+		report(s, ctx, `${unrestored.join(", ")} could not be restored: ${failure ?? "the host omitted them"}`, "warning");
 	}
 }
 
@@ -190,5 +272,5 @@ export function syncRecord(s: State, ctx: any, current: Decision) {
 	const want = wantedTools(current);
 	declareGate(s, ctx, current.gate);
 	if (want.includes(current.cotForm.name)) ensureCotTool(s, ctx, current.cotForm.name);
-	syncTools(s, ctx, want);
+	syncTools(s, ctx, want, current.prune);
 }

@@ -9,7 +9,8 @@
 		"beat": false,
 		"scrub": false,
 		"cotprompt": false,
-		"hoist": false
+		"hoist": false,
+		"prune": false
 	},
 	"inherit": "keyed",
 	"rules": [
