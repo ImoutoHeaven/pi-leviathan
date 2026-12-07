@@ -340,6 +340,12 @@ export function handleContextWithSystem(s: State, event: any, ctx: any) {
 			checkHoisted: current.hoist !== false,
 			extraHoistPrefix: heldHoistPrefix,
 			cotBlock: current.text ? "" : block,
+			vars: {
+				cwd: s.options?.cwd,
+				contextFiles: s.options?.contextFiles,
+				model: ctx?.model?.id,
+				provider: ctx?.model?.provider,
+			},
 		});
 		if (patched.messages) next = patched.messages;
 		sectionsDelivered = patched.delivered;

@@ -9863,6 +9863,183 @@ console.log("ok prune");
 		assert.equal(imgOut.messages[0].sections.preamble, STOCK_PREAMBLE, "stock preamble preserved when persona undelivered");
 	}
 
+	// Dynamic placeholders in `sections`: validation, single-pass expansion, escape, empty collapse,
+	// and multi-pass idempotence with remove + hoist + scrub.
+	{
+		for (const [label, text, pattern] of [
+			["unknown placeholder", "Dir: {{cwwd}}", /unknown placeholder/],
+			["disallowed now placeholder", "Time: {{now}}", /unknown placeholder/],
+			["unclosed placeholder", "Dir: {{cwd", /unclosed placeholder/],
+			["empty section ref", "S: {{section:}}", /invalid section placeholder/],
+			["bad section ref", "S: {{section:0bad}}", /invalid section placeholder/],
+		]) {
+			const bad = parseSections(JSON.stringify({ sections: { custom: { op: "set", text } } }));
+			assert.match(bad.error ?? "", pattern, `sections placeholders reject ${label}`);
+		}
+		assert.match(
+			parseSections(JSON.stringify({ sections: { preamble: { op: "set", text: "X {{section:preamble}}" } } })).error ?? "",
+			/cyclic section placeholder/,
+			"self-referencing section placeholder is rejected",
+		);
+		assert.match(
+			parseSections(
+				JSON.stringify({
+					sections: {
+						alpha: { op: "set", text: "{{section:beta}}" },
+						beta: { op: "set", text: "{{section:alpha}}" },
+					},
+				}),
+			).error ?? "",
+			/cyclic section placeholder/,
+			"cyclic section placeholder graph is rejected",
+		);
+
+		// Unit test: single-pass expansion (values containing `{{cwd}}` are NOT re-expanded), `\{{` escape,
+		// empty-expansion collapse, and `remove` + `{{section:...}}` pass-2 idempotence.
+		const dynSpec = parseSections(
+			JSON.stringify({
+				sections: {
+					cwd: { op: "remove" },
+					workspace: {
+						op: "set",
+						text: "Dir={{cwd}} Model={{provider}}/{{model}} Esc=\\{{cwd}}\nFromSec={{section:cwd}}\n{{context_files}}",
+					},
+					empty_only: { op: "set", text: "{{section:skills}}" },
+					rules: { op: "append", text: "{{section:skills}}" },
+				},
+			}),
+		).spec;
+		const dynVars = {
+			cwd: "C:\\proj\\repo",
+			model: "deepseek-flash",
+			provider: "CLIProxy-Chat",
+			contextFiles: [{ path: "/proj/AGENTS.md", content: "Literal {{cwd}} and {{model}} stay untouched." }],
+		};
+		const dynIn = [
+			head("", {
+				preamble: "P",
+				cwd: "<cwd>\n/fallback/dir\n</cwd>",
+				rules: "<rules>\nR1\n</rules>",
+			}),
+			{ role: "user", content: [{ type: "text", text: "go" }], timestamp: 1 },
+		];
+		const d1 = applySections(dynIn, dynSpec, null, { vars: dynVars });
+		assert.ok(d1.messages, "dynamic placeholders expand");
+		assert.equal(d1.messages[0].sections.cwd, undefined, "source cwd removed");
+		assert.equal(d1.messages[0].sections.empty_only, undefined, "empty set expansion skips creating empty shell");
+		assert.equal(d1.messages[0].sections.rules, "<rules>\nR1\n</rules>", "empty append expansion is a quiet no-op");
+		const ws = d1.messages[0].sections.workspace;
+		assert.ok(ws.includes("Dir=C:/proj/repo Model=CLIProxy-Chat/deepseek-flash Esc={{cwd}}"), "scalars normalized and escape resolved");
+		assert.ok(ws.includes("FromSec=/fallback/dir"), "{{section:cwd}} reads pre-removal body");
+		assert.ok(
+			ws.includes('<project_instructions path="/proj/AGENTS.md">\nLiteral {{cwd}} and {{model}} stay untouched.\n</project_instructions>'),
+			"context_files formatted without re-expanding embedded placeholders",
+		);
+		// Pass 2: even though `cwd` was removed on pass 1, `workspace` stays strictly idempotent!
+		assert.equal(applySections(d1.messages, dynSpec, null, { vars: dynVars }).messages, undefined, "remove + {{section:...}} is idempotent on pass 2");
+
+		// `{{cwd}}` fallback without vars.cwd: normalizes backslashes, stays idempotent after cwd removal,
+		// and does NOT falsely skip pass 1 on an existing target when a removed ref is absent on pass 1.
+		{
+			const fbSpec = parseSections(
+				JSON.stringify({
+					sections: {
+						cwd: { op: "remove" },
+						ws: { op: "set", text: "Dir={{cwd}}" },
+						preamble: { op: "set", text: "MyPersona\n{{section:cwd}}" },
+					},
+				}),
+			).spec;
+			const fbIn = [head("", { preamble: "StockPreamble", cwd: "<cwd>\nC:\\win\\path\n</cwd>" })];
+			const fb1 = applySections(fbIn, fbSpec);
+			assert.equal(fb1.messages[0].sections.ws, "<ws>\nDir=C:/win/path\n</ws>", "fallback cwd normalizes backslashes");
+			assert.equal(fb1.messages[0].sections.preamble, "MyPersona\nC:\\win\\path", "preamble expanded on pass 1");
+			assert.equal(applySections(fb1.messages, fbSpec).messages, undefined, "fallback {{cwd}} + removed cwd settles on pass 2");
+
+			// Existing target when removed ref is absent on pass 1 still applies (no false-positive skip),
+			// including literal-free templates and multi-placeholder templates on large non-matching bodies.
+			const absentIn = [head("", { preamble: "StockPreamble" })];
+			const absent1 = applySections(absentIn, fbSpec);
+			assert.equal(absent1.messages[0].sections.preamble, "MyPersona", "existing target applies even when removed ref is absent on pass 1");
+			assert.equal(applySections(absent1.messages, fbSpec).messages, undefined, "and settles on pass 2");
+
+			const multiPhSpec = parseSections(
+				JSON.stringify({
+					sections: {
+						cwd: { op: "remove" },
+						preamble: { op: "set", text: "{{cwd}}\n{{context_files}}\n{{section:cwd}}\nFooter" },
+					},
+				}),
+			).spec;
+			const largeBody = "x".repeat(3000);
+			const largeOut = applySections([head("", { preamble: largeBody })], multiPhSpec, null, { vars: { model: "m" } });
+			assert.equal(largeOut.messages[0].sections.preamble, "Footer", "linear skeleton check handles large non-matching body without backtracking");
+
+			const litFreeSpec = parseSections(
+				JSON.stringify({
+					sections: {
+						cwd: { op: "remove" },
+						preamble: { op: "set", text: "{{section:cwd}}\n{{model}}" },
+					},
+				}),
+			).spec;
+			const litFreeOut = applySections([head("", { preamble: "StockPreamble" })], litFreeSpec, null, { vars: { model: "m1" } });
+			assert.equal(litFreeOut.messages[0].sections.preamble, "m1", "literal-free template does not falsely skip pass 1");
+		}
+
+		// End-to-end guard test: before_agent_start supplies cwd + contextFiles; works with hoist + scrub.
+		const dynFile = join(tempDir, "dyn-sections.yml");
+		writeFileSync(
+			dynFile,
+			JSON.stringify({
+				sections: {
+					cwd: { op: "remove" },
+					project_context: { op: "remove" },
+					workspace: { op: "set", text: "Path: {{cwd}}\nModel: {{model}}\n{{context_files}}" },
+				},
+			}),
+		);
+		const dynScrubFile = join(tempDir, "dyn-sections-scrub.yml");
+		writeFileSync(dynScrubFile, JSON.stringify({ scope: "system+user", rules: [{ match: "AGENTS", action: "first" }] }));
+		writeConfig([{ provider: model.provider, model: model.id, sections: dynFile, hoist: true, scrub: dynScrubFile }]);
+		await command.handler("reset", { model, ui: ui() });
+		await before(
+			{
+				systemPromptOptions: {
+					cwd: "/work/demo",
+					contextFiles: [{ path: "/work/demo/AGENTS.md", content: "Follow AGENTS rules." }],
+					sections: {},
+				},
+			},
+			{ model, ui: ui() },
+		);
+		const g1 = guard(
+			{
+				type: "context_with_system",
+				messages: [
+					head("", {
+						preamble: "P",
+						cwd: "<cwd>\n/work/demo\n</cwd>",
+						project_context: "<project_context>\nOLD\n</project_context>",
+					}),
+					{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 },
+				],
+			},
+			{ model, ui: ui() },
+		);
+		assert.ok(g1?.messages, "dynamic sections deliver through guard + hoist + scrub");
+		const hoistedText = JSON.stringify(g1.messages[1].content);
+		assert.ok(hoistedText.includes("Path: /work/demo"), "cwd injected from systemPromptOptions");
+		assert.ok(hoistedText.includes("Model: deepseek-flash"), "model injected from ctx.model");
+		assert.ok(hoistedText.includes(`Follow A${ZW}GENTS rules.`), "contextFiles injected and scrubbed");
+		assert.equal(hoistedText.includes("OLD"), false, "original project_context removed");
+		assert.equal(
+			guard({ type: "context_with_system", messages: g1.messages }, { model, ui: ui() }),
+			undefined,
+			"dynamic sections + hoist + scrub settles on pass 2",
+		);
+	}
+
 	writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, persona: true }]);
 	await command.handler("reset", { model: LEVIATHAN, ui: ui() });
 }

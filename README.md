@@ -517,6 +517,20 @@ sections:
   (with forward alignment so repeated passes stay idempotent even under `scrub`), and re-wraps. When
   the target section does not exist, `prepend` and `append` are quiet no-ops.
 
+`set`, `prepend`, and `append` text supports a closed set of deterministic single-pass placeholders
+(unknown or unclosed placeholders reject the file whole; write `\{{` for a literal `{{`):
+
+- `{{cwd}}`: current working directory with `/` separators (from Pi's `systemPromptOptions.cwd`,
+  falling back to the leading `cwd` section).
+- `{{context_files}}`: loaded project context files (`AGENTS.md`, etc.) formatted as
+  `<project_instructions path="...">` blocks without Pi's lead-in sentence.
+- `{{model}}` / `{{provider}}`: active model ID and provider name.
+- `{{section:<name>}}`: unwrapped body of `<name>` from the leading `system` message (for example
+  `{{section:project_context}}`, `{{section:skills}}`, `{{section:cwd}}`).
+
+If a dynamic template expands to empty text (for example `{{context_files}}` when no context files are
+loaded), `set` is skipped and `prepend`/`append` are quiet no-ops.
+
 Because `sections` runs ahead of `hoist` and `scrub`, added or edited sections automatically hoist into
 `<system_context>` when `hoist` is enabled and undergo `scrub` rewrites when `scrub` is enabled. When
 another extension replaces the prompt with `forceSystemPrompt`, `sections` is withheld and the footer

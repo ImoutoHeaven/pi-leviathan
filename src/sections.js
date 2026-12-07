@@ -7,9 +7,108 @@ import { cachedFile, parseJsonOrYaml } from "./yaml-cache.js";
 
 export const SECTION_OPS = Object.freeze(["remove", "set", "prepend", "append"]);
 
+const SCALAR_NAMES = Object.freeze(["cwd", "context_files", "model", "provider"]);
+const SCALAR_PLACEHOLDERS = new Set(SCALAR_NAMES);
+export const SECTION_PLACEHOLDERS = Object.freeze([...SCALAR_NAMES, "section:<name>"]);
+
 const DOC_KEYS = Object.freeze(["sections"]);
 const ENTRY_KEYS = Object.freeze(["op", "text"]);
 const SECTION_NAME = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
+
+/**
+ * Parse `text` into literal and placeholder tokens in one linear pass.
+ * Supports `\{{` literal escape and closed placeholders: `{{cwd}}`, `{{context_files}}`,
+ * `{{model}}`, `{{provider}}`, and `{{section:<name>}}`.
+ */
+function compileTemplate(text, sectionName) {
+	const tokens = [];
+	const sectionRefs = [];
+	let usesCwd = false;
+	let cursor = 0;
+	let literal = "";
+	const flush = () => {
+		if (literal.length === 0) return;
+		tokens.push(Object.freeze({ kind: "literal", value: literal }));
+		literal = "";
+	};
+	while (cursor < text.length) {
+		if (text[cursor] === "\\" && text.startsWith("{{", cursor + 1)) {
+			literal += "{{";
+			cursor += 3;
+			continue;
+		}
+		if (text.startsWith("{{", cursor)) {
+			const close = text.indexOf("}}", cursor + 2);
+			if (close < 0) {
+				return { error: `section ${sectionName}: unclosed placeholder starting at offset ${cursor}` };
+			}
+			const raw = text.slice(cursor + 2, close);
+			if (SCALAR_PLACEHOLDERS.has(raw)) {
+				flush();
+				tokens.push(Object.freeze({ kind: "scalar", name: raw }));
+				if (raw === "cwd") usesCwd = true;
+			} else if (raw.startsWith("section:")) {
+				const ref = raw.slice("section:".length);
+				if (!SECTION_NAME.test(ref)) {
+					return { error: `section ${sectionName}: invalid section placeholder {{${raw}}}` };
+				}
+				flush();
+				tokens.push(Object.freeze({ kind: "section", name: ref }));
+				if (!sectionRefs.includes(ref)) sectionRefs.push(ref);
+			} else {
+				return {
+					error: `section ${sectionName}: unknown placeholder {{${raw}}} (allowed: ${SECTION_PLACEHOLDERS.join(", ")})`,
+				};
+			}
+			cursor = close + 2;
+			continue;
+		}
+		literal += text[cursor];
+		cursor += 1;
+	}
+	flush();
+	return { tokens: Object.freeze(tokens), sectionRefs: Object.freeze(sectionRefs), usesCwd };
+}
+
+function buildSkeleton(tokens, op) {
+	const chunks = [];
+	for (const token of tokens) {
+		if (token.kind !== "literal") continue;
+		const chunk = token.value.trim();
+		if (chunk.length > 0) chunks.push(chunk);
+	}
+	if (chunks.length === 0) return null;
+	const first = tokens[0];
+	const last = tokens[tokens.length - 1];
+	return Object.freeze({
+		chunks: Object.freeze(chunks),
+		anchorStart: op !== "append" && first?.kind === "literal" && first.value.trim().length > 0,
+		anchorEnd: op !== "prepend" && last?.kind === "literal" && last.value.trim().length > 0,
+	});
+}
+
+function matchesSkeleton(skeleton, body) {
+	if (!skeleton) return false;
+	const text = body.trim();
+	const { chunks, anchorStart, anchorEnd } = skeleton;
+	let cursor = 0;
+	if (anchorStart) {
+		if (!text.startsWith(chunks[0])) return false;
+		cursor = chunks[0].length;
+	}
+	const endLimit = anchorEnd ? chunks.length - 1 : chunks.length;
+	for (let i = anchorStart ? 1 : 0; i < endLimit; i++) {
+		const hit = text.indexOf(chunks[i], cursor);
+		if (hit < 0) return false;
+		cursor = hit + chunks[i].length;
+	}
+	if (anchorEnd) {
+		const last = chunks[chunks.length - 1];
+		const endAt = text.length - last.length;
+		if (endAt < cursor || !text.endsWith(last)) return false;
+	}
+	return true;
+}
 
 function readEntry(name, entry) {
 	if (!SECTION_NAME.test(name)) {
@@ -28,7 +127,17 @@ function readEntry(name, entry) {
 	}
 	if (entry.op === "remove") {
 		if (entry.text !== undefined) return { error: `section ${name}: remove takes no text` };
-		return { rule: Object.freeze({ name, op: "remove", text: null }) };
+		return {
+			rule: Object.freeze({
+				name,
+				op: "remove",
+				text: null,
+				tokens: null,
+				sectionRefs: Object.freeze([]),
+				usesCwd: false,
+				skeleton: null,
+			}),
+		};
 	}
 	if (typeof entry.text !== "string" || entry.text.trim().length === 0) {
 		return { error: `section ${name}: ${entry.op} needs a non-empty text` };
@@ -39,7 +148,44 @@ function readEntry(name, entry) {
 	if (CONTROL.test(entry.text)) {
 		return { error: `section ${name}: text carries a structural control character` };
 	}
-	return { rule: Object.freeze({ name, op: entry.op, text: entry.text.trim() }) };
+	const trimmed = entry.text.trim();
+	const compiled = compileTemplate(trimmed, name);
+	if (compiled.error) return { error: compiled.error };
+	return {
+		rule: Object.freeze({
+			name,
+			op: entry.op,
+			text: trimmed,
+			tokens: compiled.tokens,
+			sectionRefs: compiled.sectionRefs,
+			usesCwd: compiled.usesCwd,
+			skeleton: buildSkeleton(compiled.tokens, entry.op),
+		}),
+	};
+}
+
+function findSectionCycle(rules, byName) {
+	const state = new Map();
+	const visit = (name) => {
+		const status = state.get(name);
+		if (status === 1) return name;
+		if (status === 2) return null;
+		state.set(name, 1);
+		const rule = byName.get(name);
+		if (rule) {
+			for (const ref of rule.sectionRefs) {
+				const hit = visit(ref);
+				if (hit) return hit;
+			}
+		}
+		state.set(name, 2);
+		return null;
+	};
+	for (const rule of rules) {
+		const hit = visit(rule.name);
+		if (hit) return hit;
+	}
+	return null;
 }
 
 function readDocument(data) {
@@ -58,6 +204,8 @@ function readDocument(data) {
 		rules.push(read.rule);
 		byName.set(name, read.rule);
 	}
+	const cycle = findSectionCycle(rules, byName);
+	if (cycle) return { error: `section ${cycle}: cyclic section placeholder reference` };
 	return { spec: Object.freeze({ rules: Object.freeze(rules), byName }) };
 }
 
@@ -104,6 +252,95 @@ function wrapSection(name, text) {
 	return `<${name}>\n${text}\n</${name}>`;
 }
 
+function formatContextFiles(contextFiles) {
+	if (!Array.isArray(contextFiles) || contextFiles.length === 0) return "";
+	const parts = [];
+	for (const file of contextFiles) {
+		if (!file || typeof file.path !== "string" || typeof file.content !== "string") continue;
+		if (file.content.trim().length === 0) continue;
+		parts.push(`<project_instructions path="${file.path}">\n${file.content}\n</project_instructions>`);
+	}
+	return parts.join("\n\n");
+}
+
+function findHoistedSectionBody(hoisted, name, scrubSpec) {
+	if (!hoisted || hoisted.size === 0) return null;
+	for (const block of hoisted) {
+		const shell = tagShell(name, block, scrubSpec);
+		if (shell.wrapped) return shell.body;
+		if (scrubSpec) {
+			const decoded = stripScrub(block, scrubSpec);
+			if (decoded !== block && scrubText(decoded, scrubSpec) === block) {
+				const decodedShell = tagShell(name, decoded, null);
+				if (decodedShell.wrapped) return decodedShell.body;
+			}
+		}
+	}
+	return null;
+}
+
+function buildScalars(vars, rawSections, hoisted, scrubSpec) {
+	const hasExplicitCwd = typeof vars?.cwd === "string" && vars.cwd.length > 0;
+	const fallbackCwd =
+		rawSections && typeof rawSections.cwd === "string"
+			? tagShell("cwd", rawSections.cwd, scrubSpec).body
+			: findHoistedSectionBody(hoisted, "cwd", scrubSpec) ?? "";
+	const rawCwd = (hasExplicitCwd ? vars.cwd : fallbackCwd).replace(/\\/g, "/");
+	return {
+		hasExplicitCwd,
+		values: {
+			cwd: rawCwd,
+			context_files: formatContextFiles(vars?.contextFiles),
+			model: typeof vars?.model === "string" ? vars.model : "",
+			provider: typeof vars?.provider === "string" ? vars.provider : "",
+		},
+	};
+}
+
+function resolveRuleText(rule, scalarValues, rawSections, scrubSpec) {
+	if (!rule.tokens) return "";
+	let out = "";
+	for (const token of rule.tokens) {
+		if (token.kind === "literal") {
+			out += token.value;
+		} else if (token.kind === "scalar") {
+			out += scalarValues[token.name] ?? "";
+		} else if (token.kind === "section") {
+			const raw = rawSections?.[token.name];
+			out += typeof raw === "string" ? tagShell(token.name, raw, scrubSpec).body : "";
+		}
+	}
+	return out.trim();
+}
+
+function hoistedHasNamedSection(hoisted, name, scrubSpec) {
+	return findHoistedSectionBody(hoisted, name, scrubSpec) !== null;
+}
+
+function hasConsumedSectionRef(rule, rawSections, spec, hoisted, scrubSpec, hasExplicitCwd) {
+	const refs = rule.usesCwd && !hasExplicitCwd ? [...rule.sectionRefs, "cwd"] : rule.sectionRefs;
+	if (refs.length === 0) return false;
+	for (const ref of refs) {
+		if (rawSections && typeof rawSections[ref] === "string") continue;
+		if (spec.byName.get(ref)?.op === "remove" || hoistedHasNamedSection(hoisted, ref, scrubSpec)) return true;
+	}
+	return false;
+}
+
+function matchesPriorExpansion(rule, value, scrubSpec, cotBlock = "") {
+	if (!rule.skeleton) return false;
+	const detached = rule.name === KEPT_SECTION ? detachTrailingCot(value, cotBlock, scrubSpec).body : value;
+	const shell = tagShell(rule.name, detached, scrubSpec);
+	if (matchesSkeleton(rule.skeleton, shell.body)) return true;
+	if (scrubSpec) {
+		const decoded = stripScrub(detached, scrubSpec);
+		if (decoded !== detached && scrubText(decoded, scrubSpec) === detached) {
+			if (matchesSkeleton(rule.skeleton, tagShell(rule.name, decoded, null).body)) return true;
+		}
+	}
+	return false;
+}
+
 function matchesDelivered(desired, actual, scrubSpec) {
 	return actual === desired || (Boolean(scrubSpec) && scrubText(desired, scrubSpec) === actual);
 }
@@ -124,36 +361,37 @@ function detachTrailingCot(value, cotBlock, scrubSpec) {
 	return { body: value, suffix: "" };
 }
 
-function forwardAlignedThroughScrub(rule, raw, scrubSpec) {
+function forwardAlignedThroughScrub(rule, resolvedText, raw, scrubSpec) {
 	if (!scrubSpec) return false;
 	const decoded = stripScrub(raw, scrubSpec);
 	if (decoded === raw || scrubText(decoded, scrubSpec) !== raw) return false;
 	const shell = tagShell(rule.name, decoded, null);
-	if (rule.op === "prepend") return personaAligned(rule.text, shell.body, null);
-	if (rule.op === "append") return guidanceAligned(rule.text, shell.body, null);
+	if (rule.op === "prepend") return personaAligned(resolvedText, shell.body, null);
+	if (rule.op === "append") return guidanceAligned(resolvedText, shell.body, null);
 	return false;
 }
 
-function applyRuleToValue(rule, value, scrubSpec, cotBlock = "") {
+function applyRuleToValue(rule, resolvedText, value, scrubSpec, cotBlock = "") {
+	if (!resolvedText) return value;
 	const detached = rule.name === KEPT_SECTION ? detachTrailingCot(value, cotBlock, scrubSpec) : { body: value, suffix: "" };
 	const target = detached.body;
 
 	if (rule.op === "set") {
-		const desired = wrapSection(rule.name, rule.text);
+		const desired = wrapSection(rule.name, resolvedText);
 		if (matchesDelivered(desired, target, scrubSpec)) return value;
 		return detached.suffix ? `${desired}${detached.suffix}` : desired;
 	}
-	if (forwardAlignedThroughScrub(rule, target, scrubSpec)) return value;
+	if (forwardAlignedThroughScrub(rule, resolvedText, target, scrubSpec)) return value;
 	const shell = tagShell(rule.name, target, scrubSpec);
 	if (rule.op === "prepend") {
-		if (personaAligned(rule.text, shell.body, scrubSpec)) return value;
-		const nextBody = shell.body ? `${rule.text}\n\n${shell.body}` : rule.text;
+		if (personaAligned(resolvedText, shell.body, scrubSpec)) return value;
+		const nextBody = shell.body ? `${resolvedText}\n\n${shell.body}` : resolvedText;
 		const written = shell.wrapped ? `${shell.openTag}\n${nextBody}\n${shell.closeTag}` : wrapSection(rule.name, nextBody);
 		return detached.suffix ? `${written}${detached.suffix}` : written;
 	}
 	if (rule.op === "append") {
-		if (guidanceAligned(rule.text, shell.body, scrubSpec)) return value;
-		const nextBody = shell.body ? `${shell.body}\n\n${rule.text}` : rule.text;
+		if (guidanceAligned(resolvedText, shell.body, scrubSpec)) return value;
+		const nextBody = shell.body ? `${shell.body}\n\n${resolvedText}` : resolvedText;
 		const written = shell.wrapped ? `${shell.openTag}\n${nextBody}\n${shell.closeTag}` : wrapSection(rule.name, nextBody);
 		return detached.suffix ? `${written}${detached.suffix}` : written;
 	}
@@ -195,7 +433,7 @@ function isEmptySystemShell(message) {
 	return content === undefined || content === null;
 }
 
-function patchLeadingSystem(message, spec, scrubSpec, hoisted, cotBlock) {
+function patchLeadingSystem(message, spec, scrubSpec, hoisted, cotBlock, scalars) {
 	const existing = message.sections && typeof message.sections === "object" && !Array.isArray(message.sections) ? message.sections : null;
 	const nextSections = {};
 	let changed = false;
@@ -215,7 +453,17 @@ function patchLeadingSystem(message, spec, scrubSpec, hoisted, cotBlock) {
 				nextSections[name] = value;
 				continue;
 			}
-			const updated = applyRuleToValue(rule, value, scrubSpec, cotBlock);
+			// If a referenced source section was already consumed on an earlier pass AND the target
+			// already matches this rule's template skeleton, keep it intact for idempotence.
+			if (
+				hasConsumedSectionRef(rule, existing, spec, hoisted, scrubSpec, scalars.hasExplicitCwd) &&
+				matchesPriorExpansion(rule, value, scrubSpec, cotBlock)
+			) {
+				nextSections[name] = value;
+				continue;
+			}
+			const resolved = resolveRuleText(rule, scalars.values, existing, scrubSpec);
+			const updated = applyRuleToValue(rule, resolved, value, scrubSpec, cotBlock);
 			if (updated !== value) changed = true;
 			nextSections[name] = updated;
 		}
@@ -224,7 +472,16 @@ function patchLeadingSystem(message, spec, scrubSpec, hoisted, cotBlock) {
 	for (const rule of spec.rules) {
 		if (rule.op !== "set") continue;
 		if (existing && typeof existing[rule.name] === "string") continue;
-		const desired = wrapSection(rule.name, rule.text);
+		if (
+			rule.name !== KEPT_SECTION &&
+			hasConsumedSectionRef(rule, existing, spec, hoisted, scrubSpec, scalars.hasExplicitCwd) &&
+			hoistedHasNamedSection(hoisted, rule.name, scrubSpec)
+		) {
+			continue;
+		}
+		const resolved = resolveRuleText(rule, scalars.values, existing, scrubSpec);
+		if (!resolved) continue;
+		const desired = wrapSection(rule.name, resolved);
 		if (
 			rule.name !== KEPT_SECTION &&
 			hoisted &&
@@ -245,7 +502,7 @@ function patchLeadingSystem(message, spec, scrubSpec, hoisted, cotBlock) {
 	return { ...message, sections: nextSections };
 }
 
-function patchLaterSystem(message, spec, scrubSpec) {
+function patchLaterSystem(message, spec, scrubSpec, rawHeadSections, scalars, hoisted) {
 	const existing = message.sections && typeof message.sections === "object" && !Array.isArray(message.sections) ? message.sections : null;
 	if (!existing) return message;
 	const nextSections = {};
@@ -264,7 +521,15 @@ function patchLaterSystem(message, spec, scrubSpec) {
 			nextSections[name] = value;
 			continue;
 		}
-		const updated = applyRuleToValue(rule, value, scrubSpec);
+		if (
+			hasConsumedSectionRef(rule, rawHeadSections, spec, hoisted, scrubSpec, scalars.hasExplicitCwd) &&
+			matchesPriorExpansion(rule, value, scrubSpec)
+		) {
+			nextSections[name] = value;
+			continue;
+		}
+		const resolved = resolveRuleText(rule, scalars.values, rawHeadSections, scrubSpec);
+		const updated = applyRuleToValue(rule, resolved, value, scrubSpec);
 		if (updated !== value) changed = true;
 		nextSections[name] = updated;
 	}
@@ -279,25 +544,35 @@ function patchLaterSystem(message, spec, scrubSpec) {
 	return isEmptySystemShell(out) ? null : out;
 }
 
-export function applySections(messages, spec, scrubSpec = null, { checkHoisted = false, extraHoistPrefix = null, cotBlock = "" } = {}) {
+export function applySections(
+	messages,
+	spec,
+	scrubSpec = null,
+	{ checkHoisted = false, extraHoistPrefix = null, cotBlock = "", vars = null } = {},
+) {
 	if (!spec || !Array.isArray(messages) || messages.length === 0) return { messages: undefined, delivered: false };
 	const head = messages.findIndex((message) => message?.role === "system");
 	if (head < 0) return { messages: undefined, delivered: false };
 	if (spec.rules.length === 0) return { messages: undefined, delivered: true };
 
+	const rawHeadSections =
+		messages[head].sections && typeof messages[head].sections === "object" && !Array.isArray(messages[head].sections)
+			? messages[head].sections
+			: null;
 	const hoisted = checkHoisted ? hoistedSectionTexts(messages, scrubSpec, extraHoistPrefix) : null;
+	const scalars = buildScalars(vars, rawHeadSections, hoisted, scrubSpec);
 	const out = [];
 	let changed = false;
 	for (let i = 0; i < messages.length; i++) {
 		const message = messages[i];
 		if (i === head) {
-			const patched = patchLeadingSystem(message, spec, scrubSpec, hoisted, cotBlock);
+			const patched = patchLeadingSystem(message, spec, scrubSpec, hoisted, cotBlock, scalars);
 			if (patched !== message) changed = true;
 			out.push(patched);
 			continue;
 		}
 		if (i > head && message?.role === "system") {
-			const patched = patchLaterSystem(message, spec, scrubSpec);
+			const patched = patchLaterSystem(message, spec, scrubSpec, rawHeadSections, scalars, hoisted);
 			if (patched !== message) changed = true;
 			if (patched !== null) out.push(patched);
 			continue;
