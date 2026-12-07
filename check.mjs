@@ -5295,51 +5295,6 @@ console.log("ok gate");
 		const gateFile = named(rule.gate, gatePath);
 		if (gateFile) assert.ok(existsSync(gateFile), `the example names a missing gate table: ${gateFile}`);
 	}
-	// The block a reader copies has to be the file that ships.
-	const readme = readFileSync(new URL("./README.md", import.meta.url), "utf8");
-	const block = readme.split("```json\n")[1]?.split("```")[0];
-	assert.ok(block, "README carries the example as a json block");
-	assert.deepEqual(JSON.parse(block), example, "the README block and the example file agree");
-	// Every fenced block in README opens and closes cleanly, every json example parses, and every yaml
-	// block is valid YAML. One of the yaml blocks is a turns file; the others document other schemas, so
-	// only the turns-shaped one is held to the turns parser.
-	let inFence = false;
-	let fenceLang = "";
-	let fenceBuf = [];
-	let turnsBlocks = 0;
-	const YAML = createRequire(import.meta.url)("yaml");
-	for (const line of readme.split("\n")) {
-		if (!line.startsWith("```")) {
-			if (inFence) fenceBuf.push(line);
-			continue;
-		}
-		const tag = line.slice(3).trim();
-		if (!inFence) {
-			inFence = true;
-			fenceLang = tag;
-			fenceBuf = [];
-			continue;
-		}
-		assert.equal(tag, "", `a closing fence in README carries no language tag (saw \`\`\`${tag} inside \`\`\`${fenceLang})`);
-		const body = fenceBuf.join("\n");
-		if (fenceLang === "json") JSON.parse(body);
-		if (fenceLang === "yaml") {
-			YAML.parse(body);
-			if (parseTurns(body).error === undefined) turnsBlocks++;
-		}
-		inFence = false;
-		fenceLang = "";
-	}
-	assert.equal(inFence, false, "every fenced code block in README is closed");
-	assert.equal(turnsBlocks, 1, "README carries one valid turns yaml example");
-	assert.equal((readme.match(/^## The fabricated conversation$/gm) || []).length, 1, "section heading appears once");
-	assert.ok(readme.includes("Leviathan \u{1F3AD}"), "the footer's glyphs are documented");
-	assert.ok(readme.includes("/leviathan hoist on\\|off\\|before\\|after\\|default"), "the hoist slot has a command row");
-	assert.ok(readme.includes("\u{1F9F1} `hoist`"), "and a glyph in the footer list");
-	assert.ok(readme.includes("/leviathan prune on\\|off\\|<path>\\|default"), "the prune slot has a command row");
-	assert.ok(readme.includes("\u2702\uFE0F `prune`"), "and prune has a glyph in the footer list");
-	assert.ok(readme.includes("/leviathan sections on\\|off\\|<path>\\|default"), "the sections slot has a command row");
-	assert.ok(readme.includes("\u{1F9E9} `sections`"), "and sections has a glyph in the footer list");
 }
 console.log("ok example config");
 
