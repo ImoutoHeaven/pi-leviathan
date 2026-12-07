@@ -23,7 +23,9 @@ function rewritePatch(message, hoistedNames) {
 		sections[name] = value;
 	}
 	if (notices.length === 0) return message;
-	const content = [contentText(message.content), ...notices].filter((part) => part.trim().length > 0).join("\n\n");
+	const content = Array.isArray(message.content)
+		? [...message.content, { type: "text", text: notices.join("\n\n") }]
+		: [contentText(message.content), ...notices].filter((part) => part.trim().length > 0).join("\n\n");
 	const next = { ...message, content };
 	if (Object.keys(sections).length > 0) next.sections = sections;
 	else delete next.sections;

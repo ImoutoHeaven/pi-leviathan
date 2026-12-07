@@ -19,7 +19,7 @@ import {
 	turnsPath,
 } from "./config.js";
 import { loadGate } from "./gate.js";
-import { loadScrub } from "./scrub.js";
+import { loadScrub, scrubText } from "./scrub.js";
 import { loadTurns } from "./turns.js";
 import { cachedFile } from "./yaml-cache.js";
 
@@ -100,6 +100,7 @@ export type State = {
 		persona: string | false;
 		turns: string | false;
 		scrub: string | false;
+		cotprompt: boolean;
 		delivered: boolean;
 		prompted: boolean;
 		injected: boolean;
@@ -278,6 +279,7 @@ export function footerState(current: Decision, delivery: State["delivery"]) {
 				delivery.key === current.key &&
 				delivery.persona === current.persona &&
 				delivery.turns === current.turnsSpec &&
+				delivery.cotprompt === current.cotprompt &&
 				((current.persona !== false && !delivery.delivered) ||
 					(current.cotprompt && !delivery.prompted) ||
 					(current.turnsSpec !== false && !delivery.injected)),
@@ -309,6 +311,7 @@ export function noteDelivery(
 		persona: current.persona,
 		turns: current.turnsSpec,
 		scrub: current.scrubSpec,
+		cotprompt: current.cotprompt,
 		delivered,
 		prompted,
 		injected,
@@ -320,6 +323,7 @@ export function noteDelivery(
 		before.persona === s.delivery.persona &&
 		before.turns === s.delivery.turns &&
 		before.scrub === s.delivery.scrub &&
+		before.cotprompt === s.delivery.cotprompt &&
 		before.delivered === s.delivery.delivered &&
 		before.prompted === s.delivery.prompted &&
 		before.injected === s.delivery.injected &&
@@ -332,6 +336,39 @@ export function noteDelivery(
 
 export function forgetDelivery(s: State) {
 	s.delivery = null;
+}
+
+export function releaseForced(s: State) {
+	const held = s.forced;
+	if (!held) return;
+	s.forced = null;
+	const owner = held.owner;
+	if (owner && typeof owner === "object" && owner.forceSystemPrompt === held.applied) owner.forceSystemPrompt = held.source;
+}
+
+export function syncForced(s: State, spec: any, options: any) {
+	if (!options || typeof options !== "object") return;
+	const at = options.forceSystemPrompt;
+	const held = s.forced;
+	if (held && held.owner !== options) releaseForced(s);
+	const current = s.forced;
+	if (at === undefined || !spec) {
+		if (current) releaseForced(s);
+		return;
+	}
+	if (current) {
+		if (current.applied !== at) {
+			releaseForced(s);
+		} else {
+			const next = scrubText(current.source, spec);
+			current.applied = next;
+			if (next !== at) options.forceSystemPrompt = next;
+			return;
+		}
+	}
+	const applied = scrubText(at, spec);
+	s.forced = { owner: options, source: at, applied };
+	if (applied !== at) options.forceSystemPrompt = applied;
 }
 
 export function syncChannel(s: State, ctx: any, inherit: string) {

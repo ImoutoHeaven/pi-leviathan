@@ -9,6 +9,7 @@ import {
 	hasModel,
 	noteDelivery,
 	report,
+	syncForced,
 	type CotForm,
 	type Decision,
 	type State,
@@ -26,9 +27,8 @@ const STOCK_PREAMBLE =
 function headText(content: any) {
 	if (typeof content === "string") return content;
 	if (!Array.isArray(content)) return undefined;
-	if (content.length === 1 && content[0]?.type === "text") return content[0].text;
-	if (!content.every((block) => block?.type === "text")) return undefined;
-	return content.map((block) => block.text).join("\n");
+	if (!content.every((block) => block?.type === "text" && typeof block.text === "string")) return undefined;
+	return content.length === 1 ? content[0].text : content.map((block) => block.text).join("\n");
 }
 
 function leadingSystem(messages: any[]) {
@@ -99,39 +99,6 @@ function matchHeld(messages: any[], at: number, candidate: any[], spec: any) {
 	return null;
 }
 
-export function releaseForced(s: State) {
-	const held = s.forced;
-	if (!held) return;
-	s.forced = null;
-	const owner = held.owner;
-	if (owner && typeof owner === "object" && owner.forceSystemPrompt === held.applied) owner.forceSystemPrompt = held.source;
-}
-
-function syncForced(s: State, spec: any, options: any) {
-	if (!options || typeof options !== "object") return;
-	const at = options.forceSystemPrompt;
-	const held = s.forced;
-	if (held && held.owner !== options) releaseForced(s);
-	const current = s.forced;
-	if (at === undefined || !spec) {
-		if (current) releaseForced(s);
-		return;
-	}
-	if (current) {
-		if (current.applied !== at) {
-			releaseForced(s);
-		} else {
-			const next = scrubText(current.source, spec);
-			current.applied = next;
-			if (next !== at) options.forceSystemPrompt = next;
-			return;
-		}
-	}
-	const applied = scrubText(at, spec);
-	s.forced = { owner: options, source: at, applied };
-	if (applied !== at) options.forceSystemPrompt = applied;
-}
-
 function extractHeldTurns(s: State, ctx: any, current: Decision, effectiveCot: CotForm, messages: any[]) {
 	const empty = { work: messages, heldBlock: null as any[] | null, heldHoistPrefix: null as any[] | null, fabricatedAt: 0, fabricatedSkip: 0, heldShape: true };
 	if (!current.turns) return empty;
@@ -167,10 +134,14 @@ function extractHeldTurns(s: State, ctx: any, current: Decision, effectiveCot: C
 	const firstCompare = heldHoistPrefix
 		? { ...messages[firstNonSystem], content: messages[firstNonSystem].content.slice(heldHoistPrefix.length) }
 		: messages[firstNonSystem];
-	const kept =
-		live.length === match.length &&
-		sameMessage(firstCompare, live[0]) &&
-		live.slice(1).every((item: any, k: number) => sameMessage(messages[firstNonSystem + 1 + k], item));
+	const projectedLive = current.scrub ? scrubMessages(live, current.scrub) ?? live : live;
+	const liveForms = projectedLive === live ? [live] : [live, projectedLive];
+	const kept = liveForms.some(
+		(form) =>
+			form.length === match!.length &&
+			sameMessage(firstCompare, form[0]) &&
+			form.slice(1).every((item: any, k: number) => sameMessage(messages[firstNonSystem + 1 + k], item)),
+	);
 	report(
 		s,
 		ctx,
@@ -290,7 +261,11 @@ function applySystemPrompt(
 	const resections = sections !== target.sections;
 	if (content !== existing || resections) {
 		next ??= marked.slice();
-		next[at] = { ...target, content, ...(resections ? { sections } : {}) };
+		next[at] = {
+			...target,
+			...(content !== existing ? { content } : {}),
+			...(resections ? { sections } : {}),
+		};
 	}
 	return { next, delivered, prompted };
 }
@@ -333,8 +308,12 @@ export function handleContextWithSystem(s: State, event: any, ctx: any) {
 	syncForced(s, current.scrub, s.options);
 	const forced = s.options?.forceSystemPrompt !== undefined;
 	s.request = { scrub: current.scrub, gate: current.gate };
-	if (current.text && forced) {
-		report(s, ctx, `${basename(current.persona as string)} is not delivered (another extension replaced the system prompt)`, "warning");
+	if (forced) {
+		if (current.text) {
+			report(s, ctx, `${basename(current.persona as string)} is not delivered (another extension replaced the system prompt)`, "warning");
+		} else if (current.cotprompt) {
+			report(s, ctx, "cotprompt is not delivered (another extension replaced the system prompt)", "warning");
+		}
 	}
 
 	const activeTools = readActiveTools(s);
@@ -345,8 +324,8 @@ export function handleContextWithSystem(s: State, event: any, ctx: any) {
 			: current.cotForm;
 
 	const extracted = extractHeldTurns(s, ctx, current, effectiveCot, messages);
-	const { work, heldHoistPrefix, heldShape } = extracted;
-	let { heldBlock, fabricatedAt, fabricatedSkip } = extracted;
+	let { work, heldBlock, fabricatedAt, fabricatedSkip } = extracted;
+	const { heldHoistPrefix, heldShape } = extracted;
 
 	let withheld = false;
 	if (heldBlock) {
@@ -360,6 +339,17 @@ export function handleContextWithSystem(s: State, event: any, ctx: any) {
 					: `${basename(current.turnsPath ?? "")} is withheld (${missingHeld} is not active in this session)`,
 				"warning",
 			);
+			if (!forced && heldHoistPrefix && !canHoist(work, leadingSystem(work))) {
+				const target = work.findIndex((m) => m?.role === "user" || m?.role === "custom");
+				if (target >= 0) {
+					const host = work[target];
+					const existing = Array.isArray(host.content)
+						? host.content
+						: [{ type: "text", text: typeof host.content === "string" ? host.content : "" }];
+					work = work.slice();
+					work[target] = { ...host, content: [...heldHoistPrefix, ...existing] };
+				}
+			}
 			heldBlock = null;
 			withheld = true;
 		}

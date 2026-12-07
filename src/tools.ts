@@ -41,7 +41,7 @@ function requestScrub(s: State) {
 }
 
 function requestGate(s: State) {
-	return s.request?.gate ?? s.decision?.gate ?? null;
+	return s.request ? s.request.gate : (s.decision?.gate ?? null);
 }
 
 function gateTool(s: State, spec: ReturnType<typeof loadGate>["spec"]) {

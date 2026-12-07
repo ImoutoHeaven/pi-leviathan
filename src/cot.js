@@ -103,6 +103,20 @@ export function isCotPairMessage(message, names) {
 	return getCotPairCall(message, names) !== null;
 }
 
+export function toStandalonePair(pairMsg, ackMsg, names) {
+	const call = getCotPairCall(pairMsg, names);
+	if (!call) return null;
+	const id = String(call.id ?? "");
+	if (!id.startsWith(PAIR_PREFIX) || id.startsWith(STANDALONE_PAIR_PREFIX)) return null;
+	const nextId = `${STANDALONE_PAIR_PREFIX}${id.slice(PAIR_PREFIX.length)}`;
+	const nextPair = {
+		...pairMsg,
+		content: pairMsg.content.map((b) => (b === call ? { ...b, id: nextId } : b)),
+	};
+	const nextAck = ackMsg?.role === "toolResult" ? { ...ackMsg, toolCallId: nextId } : ackMsg;
+	return [nextPair, nextAck];
+}
+
 export function failedStop(message) {
 	return message?.stopReason === "error" || message?.stopReason === "aborted";
 }
@@ -222,7 +236,7 @@ function classifyThinkingSignature(sig) {
 		if (parsed && typeof parsed === "object") {
 			const hasSummary = Array.isArray(parsed.summary) && parsed.summary.length > 0;
 			const hasContent = Array.isArray(parsed.content) && parsed.content.length > 0;
-			return !parsed.encrypted_content && !hasSummary && hasContent ? "plaintext" : "opaque";
+			return !parsed.encrypted_content && !parsed.signature && !hasSummary && hasContent ? "plaintext" : "opaque";
 		}
 	} catch {
 		return "opaque";

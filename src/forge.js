@@ -49,7 +49,7 @@ export function forgeOne(message, live, spec, index = 0, names = [spec?.name]) {
 		}
 		const cot = mergeCotPieces([thinking, interior]);
 		if (!cot || (hadFence && cot === interior)) return null;
-		const standalone = tail.length === 0;
+		const standalone = tail.every((item) => item.kind === "text" && item.text === "" && !item.block?.textSignature);
 		const pair = cotPair(cot, spec.name, pairId(`${index}\u0000${cot}`, message, standalone), message);
 		if (standalone) return pair;
 		return [...pair, hadFence ? { ...message, content: [...thinkingBlocks, ...tailBlocks(tail)], forgedCot: true } : message];

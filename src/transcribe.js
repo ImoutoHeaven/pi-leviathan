@@ -11,6 +11,7 @@ import {
 	splitThinking,
 	splitTurn,
 	stripTags,
+	toStandalonePair,
 	visibleTail,
 	withFence,
 } from "./cot.js";
@@ -26,7 +27,9 @@ function sameBlocks(a, b) {
 
 function scrubTextBlock(block, text) {
 	if (block?.type === "text" && block.textSignature === undefined && block.text === text) return block;
-	return { type: "text", text };
+	const next = block?.type === "text" ? { ...block, text } : { type: "text", text };
+	delete next.textSignature;
+	return next;
 }
 
 function scrubOtherBlock(block) {
@@ -160,13 +163,23 @@ export function transcribeHistory(messages, spec, names, options = {}) {
 			const thinkingPart = resolveThinkingPart(thinking, plaintext, mode, useThinking);
 			const cot = mergeCotPieces([thinkingPart, interior]);
 			const updatedPair = cot ? mergeIntoPair(pair, cot, names) : null;
-			const nextPair = updatedPair ?? scrubEnvelope(pair, pair.content.map((b) => scrubOtherBlock(b)));
+			const nextPair =
+				updatedPair ??
+				scrubEnvelope(
+					pair,
+					pair.content.map((b) => (b?.type === "text" ? scrubTextBlock(b, b.text) : scrubOtherBlock(b))),
+				);
 			if (nextPair !== pair) {
 				out[out.length - 2] = nextPair;
 				changed = true;
 			}
 			const rest = tailContent(tail);
 			if (rest.length === 0) {
+				const promoted = toStandalonePair(out[out.length - 2], out[out.length - 1], names);
+				if (promoted) {
+					out[out.length - 2] = promoted[0];
+					out[out.length - 1] = promoted[1];
+				}
 				changed = true;
 				continue;
 			}

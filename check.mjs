@@ -1950,7 +1950,19 @@ console.log("ok a text block before the fence is not the fence's");
 	// assembled at run time. Neither is a shape a provider-aware extension would need, and a line
 	// scan is the wrong instrument for both.
 	{
-		const ADAPTERS = [/openai/i, /anthropic/i, /mistral/i, /google-generative/i, /google-vertex/i, /azure-openai/i];
+		const ADAPTERS = [
+			/openai/i,
+			/anthropic/i,
+			/mistral/i,
+			/google-generative/i,
+			/google-gemini/i,
+			/google-vertex/i,
+			/azure-openai/i,
+			/bedrock/i,
+			/openrouter/i,
+			/deepseek-api/i,
+			/\bxai\b/i,
+		];
 		// Asking an api value what it is. A method call, an index, a comparison against a literal, a
 		// coercion into one, or a hand-off to a helper that reads it. Pi's own handle is not a model's
 		// api, so it is cut out before these run; the cut is keyed on the calls only an ExtensionAPI
@@ -1976,6 +1988,7 @@ console.log("ok a text block before the fence is not the fence's");
 		// A comparison against an identifier is fine only when the identifier is pi's sentinel, an
 		// absence, or another message's own stamp. Any other name is an indirection to a value.
 		const COMPARE_IDENT = /\bapi\b\s*(?:===|!==|==|!=)\s*(?!["'`])([\w$]+(?:\??\.[\w$]+)*)/;
+		const COMPARE_IDENT_REV = /([\w$]+(?:\??\.[\w$]+)*)\s*(?:===|!==|==|!=)\s*(?:[\w$?.]*\.)?api\b/;
 		const ALLOWED_IDENT = new Set(["VIRTUAL_MODEL_API", "undefined", "null"]);
 		// A dispatch on the value is a branch even without a comparison, and a numeric comparison is a
 		// comparison against something that is not a stamp.
@@ -2039,6 +2052,11 @@ console.log("ok a text block before the fence is not the fence's");
 				assert.ok(
 					!compared || ALLOWED_IDENT.has(compared[1]) || /\.api$/.test(compared[1]),
 					`${at} compares api to ${compared?.[1]}: ${line.trim()}`,
+				);
+				const comparedRev = COMPARE_IDENT_REV.exec(body);
+				assert.ok(
+					!comparedRev || ALLOWED_IDENT.has(comparedRev[1]) || /\.api$/.test(comparedRev[1]),
+					`${at} compares ${comparedRev?.[1]} to api: ${line.trim()}`,
 				);
 				assert.equal(SWITCH.test(body), false, `${at} switches on an api value: ${line.trim()}`);
 				assert.equal(NUMERIC.test(body), false, `${at} compares api to a number: ${line.trim()}`);
@@ -8788,5 +8806,106 @@ console.log("ok hoist reaches the command surface");
 	assert.equal(guardRun([bash, hoistHead(), hoistTurn("one")]), undefined, "a forced prompt leaves a late system message in place");
 }
 console.log("ok hoist promotes a late leading system message");
+
+// Audit regression suite: standalone pair prefix stability, turns+scrub Pass-2 fast path,
+// hoist non-text patch preservation, mid-session model switching, and forced prompt restoration.
+{
+	// 1. forge -> transcribe standalone pair must not absorb a subsequent assistant turn.
+	const foreignFenceOnly = {
+		role: "assistant",
+		provider: "p1",
+		api: "a1",
+		model: "m1",
+		content: [
+			{ type: "thinking", thinking: "plan one" },
+			{ type: "text", text: "<think>plan one</think>" },
+		],
+		stopReason: "stop",
+		timestamp: 1,
+	};
+	const turn2 = {
+		role: "assistant",
+		provider: "p1",
+		api: "a1",
+		model: "m1",
+		content: [
+			{ type: "thinking", thinking: "plan two" },
+			{ type: "text", text: "answer two" },
+		],
+		stopReason: "stop",
+		timestamp: 2,
+	};
+	const live = { provider: "p2", api: "a2", id: "m2" };
+	const forged = forgeHistory([foreignFenceOnly], live, TOOL_THINK, ["think"]);
+	const tr1 = transcribeHistory(forged, TOOL_THINK, ["think"], { mode: "merge", live, forge: true });
+	const tr2 = transcribeHistory([...tr1, turn2], TOOL_THINK, ["think"], { mode: "merge", live, forge: true });
+	assert.equal(prefixStable(tr1, tr2), null, "standalone pair keeps prefix stable when a second turn arrives");
+
+	// 2. hoist rewritePatch preserves non-text blocks on array-valued later system patches.
+	const imgBlock = { type: "image", data: "abc", mimeType: "image/png" };
+	const hoistedPatch = hoistSections([
+		{ role: "system", content: "", sections: { [KEPT_SECTION]: "pre", rules: "R1" } },
+		{ role: "user", content: [{ type: "text", text: "hi" }] },
+		{ role: "system", content: [imgBlock, { type: "text", text: "note" }], sections: { rules: "R2" } },
+	]);
+	assert.ok(Array.isArray(hoistedPatch[2].content), "array patch content stays an array");
+	assert.deepEqual(hoistedPatch[2].content[0], imgBlock, "non-text blocks survive hoist patch rewrite");
+
+	// 3. turns + scrub Pass 2 keeps heldShape without emitting a spurious re-send warning.
+	const command = commands.get("leviathan");
+	const scrubTurnFile = join(tempDir, "scrub-turns-pass2.yml");
+	const scrubRuleFile = join(tempDir, "scrub-turns-rules.json");
+	writeFileSync(scrubTurnFile, "- user: alpha trigger\n- assistant: ok\n");
+	writeFileSync(scrubRuleFile, JSON.stringify({ scope: "system+user", rules: [{ match: "trigger", action: "first" }] }));
+	writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, turns: scrubTurnFile, scrub: scrubRuleFile }]);
+	const uScrub = ui();
+	const ctxScrub = { model: LEVIATHAN, ui: uScrub };
+	await command.handler("reset", ctxScrub);
+	await before({ systemPromptOptions: { sections: {} } }, ctxScrub);
+	const pass1 = guard({ type: "context_with_system", messages: [head(""), { role: "user", content: [{ type: "text", text: "hi" }] }] }, ctxScrub);
+	assert.ok(pass1?.messages, "pass 1 splices and scrubs turns");
+	uScrub.notes.length = 0;
+	const pass2 = guard({ type: "context_with_system", messages: pass1.messages }, ctxScrub);
+	assert.equal(pass2, undefined, "pass 2 is a fixed point");
+	assert.equal(
+		uScrub.notes.some(([, m]) => /re-sent in its current spelling/.test(m)),
+		false,
+		"pass 2 does not emit a spurious re-send warning",
+	);
+
+	// 4. configure() on Model B does not hijack Model A's unapplied keyed overrides.
+	const modelA = { provider: "provA", id: "modA" };
+	const modelB = { provider: "provB", id: "modB" };
+	writeConfig([], { inherit: "keyed" });
+	await command.handler("reset", { model: modelA, ui: ui() });
+	await command.handler("persona on", { model: modelA, ui: ui() });
+	await command.handler("beat on", { model: modelB, ui: ui() });
+	const uPanelB = ui();
+	await command.handler("", { model: modelB, ui: uPanelB });
+	assert.match(uPanelB.notes.at(-1)[1], /persona\s+off/, "Model B does not inherit Model A's keyed persona");
+	assert.match(uPanelB.notes.at(-1)[1], /beat\s+on \(session\)/, "Model B receives its own beat override");
+
+	// 5. reapply() restores forceSystemPrompt immediately when scrub is turned off mid-run.
+	writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, scrub: scrubRuleFile }]);
+	const ctxF = { model: LEVIATHAN, ui: ui() };
+	await command.handler("reset", ctxF);
+	const opts = { sections: {}, forceSystemPrompt: "raw trigger text" };
+	await before({ systemPromptOptions: opts }, ctxF);
+	guard({ type: "context_with_system", messages: [head(""), { role: "user", content: [{ type: "text", text: "hi" }] }] }, ctxF);
+	assert.notEqual(opts.forceSystemPrompt, "raw trigger text", "forceSystemPrompt is scrubbed while scrub is on");
+	await command.handler("scrub off", ctxF);
+	assert.equal(opts.forceSystemPrompt, "raw trigger text", "scrub off restores forceSystemPrompt immediately in reapply()");
+
+	// 6. panel() agrees with buildDecision() when inherit changes to tree on disk.
+	writeConfig([], { inherit: "keyed" });
+	await command.handler("reset", { model: modelA, ui: ui() });
+	await command.handler("beat on", { model: modelA, ui: ui() });
+	writeConfig([], { inherit: "tree" });
+	const uTree = ui();
+	await command.handler("", { model: modelB, ui: uTree });
+	assert.doesNotMatch(uTree.notes.at(-1)[1], /\(not applied\)/, "panel marks tree-governed override as applied");
+	await command.handler("reset", { model: LEVIATHAN, ui: ui() });
+}
+console.log("ok audit regressions");
 
 console.log("ok all");

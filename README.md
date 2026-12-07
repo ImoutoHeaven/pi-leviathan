@@ -477,9 +477,10 @@ Session overrides last for the lifetime of the process across `/new` and `/reloa
 native host's own session and tool-loadout persistence is its own. Each loaded extension
 instance keeps its own session answer, decision, delivery state, and gate activation, so multiple
 sessions in one process stay isolated while newly created instances read the process-level answer.
-Switching models retains stored session slots without applying them until the next command re-keys
-the answer to the active model. Under `tree`, the first command creates one shared answer for every
-model in the process tree.
+Switching models retains stored session slots without applying them; running a slot command on another
+model under `keyed` starts a fresh override for the active model (preserving only any session `inherit`
+scope) instead of copying the previous model's slots. Under `tree`, the first command creates one shared
+answer for every model in the process tree.
 
 ## Commands
 
