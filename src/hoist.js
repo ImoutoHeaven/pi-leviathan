@@ -32,6 +32,12 @@ function rewritePatch(message, hoistedNames) {
 	return next;
 }
 
+function hoistStart(messages, spec) {
+	const skip = Math.max(0, spec.skip ?? 0);
+	const at = spec.at === undefined ? messages.findIndex((message) => message?.role !== "system") : Math.max(0, spec.at);
+	return at < 0 ? messages.length : at + skip;
+}
+
 export function canHoist(messages, headIndex = 0, spec = {}) {
 	if (!Array.isArray(messages) || headIndex < 0 || headIndex >= messages.length) return false;
 	const head = messages[headIndex];
@@ -41,7 +47,8 @@ export function canHoist(messages, headIndex = 0, spec = {}) {
 		([name, value]) => typeof value === "string" && value.length > 0 && !keep.has(name),
 	);
 	if (!hasHoistable) return false;
-	return messages.some((message) => MERGE_ROLES.has(message?.role));
+	const start = spec.at === undefined && spec.skip === undefined ? 0 : hoistStart(messages, spec);
+	return messages.some((message, index) => index >= start && MERGE_ROLES.has(message?.role));
 }
 
 export function splitHoistPrefix(message, spec = {}) {
@@ -86,9 +93,7 @@ export function hoistSections(messages, spec = {}) {
 	}
 	if (hoisted.length === 0) return undefined;
 
-	const skip = Math.max(0, spec.skip ?? 0);
-	const at = spec.at === undefined ? messages.findIndex((message) => message?.role !== "system") : Math.max(0, spec.at);
-	const start = at + skip;
+	const start = hoistStart(messages, spec);
 	const target = messages.findIndex((message, index) => index >= start && MERGE_ROLES.has(message?.role));
 	if (target < 0) return undefined;
 

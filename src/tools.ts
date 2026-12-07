@@ -1,5 +1,6 @@
 import { COT_ACK } from "./cot.js";
 import { authorizeGate, GATE_TOOL, gateDeclaration, loadGate, normalizeFields } from "./gate.js";
+import { stripScrub } from "./scrub.js";
 import { report, type Decision, type State, type TurnSpec } from "./state.ts";
 
 export function readActiveTools(s: State): string[] | undefined {
@@ -36,8 +37,9 @@ export function missingTurnTool(s: State, current: Decision, activeTools: string
 	return null;
 }
 
-function requestScrub(s: State) {
-	return s.request?.scrub;
+function gateDecoder(s: State) {
+	const spec = s.request?.scrub;
+	return spec ? (text: string) => stripScrub(text, spec, { foldFrames: true }) : undefined;
 }
 
 function requestGate(s: State) {
@@ -49,10 +51,10 @@ function gateTool(s: State, spec: ReturnType<typeof loadGate>["spec"]) {
 		...gateDeclaration(spec),
 		prepareArguments: (args: any) => {
 			const input = args && typeof args === "object" ? args : {};
-			return { ...input, fields: normalizeFields(input.fields, requestScrub(s)) };
+			return { ...input, fields: normalizeFields(input.fields, gateDecoder(s)) };
 		},
 		async execute(toolCallId: string, params: any) {
-			const fields = normalizeFields(params?.fields, requestScrub(s));
+			const fields = normalizeFields(params?.fields, gateDecoder(s));
 			const ruling = authorizeGate(requestGate(s), { ...params, fields }, { id: toolCallId, at: new Date().toISOString() });
 			if (ruling.error) throw new Error(ruling.error);
 			return {
@@ -105,7 +107,11 @@ function ensureCotTool(s: State, ctx: any, name: string) {
 		Array.isArray(all) &&
 		all.some((tool: any) => {
 			const existingName = typeof tool === "string" ? tool : tool?.name;
-			return typeof existingName === "string" && existingName.toLowerCase() === name.toLowerCase();
+			return (
+				typeof existingName === "string" &&
+				!s.cotTools.has(existingName) &&
+				existingName.toLowerCase() === name.toLowerCase()
+			);
 		})
 	) {
 		s.blocked.add(name);

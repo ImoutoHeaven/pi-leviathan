@@ -12,7 +12,8 @@ import { configCots, configPath, cotNames, cotSpec, DEFAULT_COT, DEFAULT_GATE, D
 import { applies, decode, encode, ENV_NAME, isModelKey, modelKey, modelLabel, publish } from "./src/channel.js";
 import { loadTurns, parseTurns, toMessages } from "./src/turns.js";
 import { forgeHistory, forgeOne, isSameModel, ownCot, prefixStable } from "./src/forge.js";
-import { applyAction, BJOIN, CGJ, FRAME_CLOSE, guidanceAligned, loadScrub, parseScrub, personaAligned, personaWitness, SCRUB_ACTIONS, SCRUB_SCOPES, scrubMessages, scrubText, SHY, stripMarkers, stripScrub, stripWritten, ZW } from "./src/scrub.js";
+import { applyAction, BJOIN, CGJ, FRAME_CLOSE, loadScrub, parseScrub, SCRUB_ACTIONS, SCRUB_SCOPES, scrubMessages, scrubText, SHY, stripMarkers, stripScrub, stripWritten, ZW } from "./src/scrub.js";
+import { guidanceAligned, personaAligned, personaWitness } from "./src/scrub-align.js";
 import { COT_ACK, cotPair, fenced as carriesCot, opensWith, splitTurn, stripTags } from "./src/cot.js";
 import { beatClear, beatHistory, beatOne, beatText } from "./src/beat.js";
 import { transcribeHistory, transcribeOne } from "./src/transcribe.js";
@@ -2009,12 +2010,17 @@ console.log("ok a text block before the fence is not the fence's");
 			"src/commands.ts",
 			"src/config.js",
 			"src/cot.js",
+			"src/decision.ts",
 			"src/forge.js",
 			"src/gate.js",
 			"src/hoist.js",
 			"src/pipeline.ts",
+			"src/scrub-align.js",
+			"src/scrub-codec.js",
+			"src/scrub-generated.js",
 			"src/scrub.js",
 			"src/state.ts",
+			"src/system-prompt.ts",
 			"src/tools.ts",
 			"src/transcribe.js",
 			"src/turns.js",
@@ -2022,7 +2028,7 @@ console.log("ok a text block before the fence is not the fence's");
 		]) {
 			assert.ok(files.includes(file), `the adapter guard must cover ${file}`);
 		}
-		assert.ok(files.length >= 17, "the guard must reach the package's source files");
+		assert.ok(files.length >= 22, "the guard must reach the package's source files");
 		let forgeReads = 0;
 		for (const file of files) {
 			const source = readFileSync(new URL(`./${file}`, import.meta.url), "utf8");
@@ -2034,7 +2040,7 @@ console.log("ok a text block before the fence is not the fence's");
 				if (/^\s*(?:\*|\/\/)/.test(line)) return;
 				// Counted on the property read rather than on the bare word, so renaming a local out of the
 				// picture cannot make the scan look emptier than it is.
-				if (file === "src/forge.js" && /\.api\b/.test(line)) forgeReads++;
+				if (file === "src/cot.js" && /\.api\b/.test(line)) forgeReads++;
 				const at = `${file}:${index + 1}`;
 				// Pi's own handle is cut out of the line rather than used to excuse it: a line that holds both
 				// the handle and a model's api would otherwise carry the exemption over to the model's api.
@@ -2338,7 +2344,7 @@ console.log("ok guard places the text");
 		const block = toMessages(loaded.specs, {
 			provider: LEVIATHAN.provider,
 			api: LEVIATHAN.api,
-			model: LEVIATHAN.id,
+			model: "",
 			cot: TEXT_THINK,
 		});
 		assert.deepEqual(result.messages.slice(1, 1 + block.length), block, "the fabricated block lands right after the head");
@@ -2712,7 +2718,7 @@ console.log("ok shipped turns injected by default");
 	assert.equal(result.messages[2].content[0].text, "ok");
 	assert.equal(result.messages[2].provider, "CLIProxy-Chat", "a fabricated assistant carries the live provider");
 	assert.equal(result.messages[2].api, LEVIATHAN.api, "and the live api");
-	assert.equal(result.messages[2].model, "deepseek-flash", "and the live model");
+	assert.equal(result.messages[2].model, "", "model is cleared so Pi normalizes synthetic tool-call IDs across all providers");
 	assert.equal(result.messages[3], turn, "the real message follows the block");
 	const u = ui();
 	assert.equal(guard({ type: "context_with_system", messages: result.messages }, { model: LEVIATHAN, ui: u }), undefined, "a repeated call does not stack");
@@ -5247,7 +5253,11 @@ console.log("ok gate execute");
 		assert.equal(readFileSync(join(RULES_DIR, DEFAULT_SCRUB), "utf8").includes(`"${code}"`), false, `${code} is not written in ${DEFAULT_SCRUB}`);
 		const written = scrubText(code, shipped);
 		assert.notEqual(written, code, `${code} is rewritten on the wire`);
-		assert.deepEqual(normalizeFields([written], shipped), [code], `and ${code} reads back as itself`);
+		assert.deepEqual(
+			normalizeFields([written], (text) => stripScrub(text, shipped, { foldFrames: true })),
+			[code],
+			`and ${code} reads back as itself`,
+		);
 	}
 }
 console.log("ok the gate file and its scrub expansion");
@@ -7962,10 +7972,12 @@ console.log("ok the persona witness");
 {
 	const script = join(tempDir, "witness-heap.mjs");
 	const module = new URL("./src/scrub.js", import.meta.url).href;
+	const alignModule = new URL("./src/scrub-align.js", import.meta.url).href;
 	writeFileSync(
 		script,
 		[
-			`import { BJOIN, CGJ, FRAME_CLOSE, parseScrub, personaAligned, scrubText } from ${JSON.stringify(module)};`,
+			`import { BJOIN, CGJ, FRAME_CLOSE, parseScrub, scrubText } from ${JSON.stringify(module)};`,
+			`import { personaAligned } from ${JSON.stringify(alignModule)};`,
 			`const specOf = (rules) => {`,
 			`  const parsed = parseScrub(JSON.stringify({ rules }));`,
 			`  if (!parsed.spec) throw new Error(parsed.error);`,
@@ -8904,6 +8916,161 @@ console.log("ok hoist promotes a late leading system message");
 	const uTree = ui();
 	await command.handler("", { model: modelB, ui: uTree });
 	assert.doesNotMatch(uTree.notes.at(-1)[1], /\(not applied\)/, "panel marks tree-governed override as applied");
+
+	// 7. gate + scrub case-normalized lookup works for framed actions (replace, delimiter, prandom).
+	{
+		const framedScrub = parseScrub(
+			JSON.stringify({
+				scope: "system",
+				rules: [
+					{ match: "PENTEST", action: "delimiter", delimiters: ["-"] },
+					{ match: "BUSINESS", action: "replace", text: "audit_code" },
+					{ match: "EXPLOIT", action: "prandom", steps: [{ op: "swap", count: 1 }] },
+				],
+			}),
+		).spec;
+		const decode = (text) => stripScrub(text, framedScrub, { foldFrames: true });
+		const penFrame = scrubText("PENTEST", framedScrub);
+		const bizFrame = scrubText("BUSINESS", framedScrub);
+		const expFrame = scrubText("EXPLOIT", framedScrub);
+		assert.deepEqual(normalizeFields([penFrame.toLowerCase()], decode), ["PENTEST"], "lowercase delimiter frame decodes to PENTEST");
+		assert.deepEqual(normalizeFields([bizFrame.toUpperCase()], decode), ["BUSINESS"], "uppercase replace frame decodes to BUSINESS");
+		assert.deepEqual(normalizeFields([expFrame.toLowerCase()], decode), ["EXPLOIT"], "lowercase prandom frame decodes to EXPLOIT");
+		// Request-side stripScrub remains case-exact when foldFrames is false.
+		assert.equal(stripScrub(penFrame.toLowerCase(), framedScrub), penFrame.toLowerCase(), "request-side stripScrub keeps exact frame case");
+	}
+
+	// 8. Mid-session model switch and CoT form/name switch recognize held turns without duplicating them.
+	{
+		const cotTurnFile = join(tempDir, "cot-switch-turns.yml");
+		writeFileSync(cotTurnFile, "- user: q\n- assistant:\n    cot: secret step\n    text: done\n");
+		writeConfig([
+			{ provider: modelA.provider, model: modelA.id, turns: cotTurnFile, cot: "toolcall:think" },
+			{ provider: modelB.provider, model: modelB.id, turns: cotTurnFile, cot: "text:analysis" },
+		]);
+		activeTools = ["read", "think"];
+		await command.handler("reset", { model: modelA, ui: ui() });
+		await before({ systemPromptOptions: { sections: {} } }, { model: modelA, ui: ui() });
+		const onA = guard(
+			{ type: "context_with_system", messages: [head(""), { role: "user", content: [{ type: "text", text: "hi" }] }] },
+			{ model: modelA, ui: ui() },
+		);
+		assert.ok(onA?.messages, "model A splices toolcall:think turns");
+		// Switch to model B (text:analysis): held block must be re-rendered, not duplicated.
+		await select({ type: "model_select", model: modelB }, { model: modelB, ui: ui() });
+		const onB = guard({ type: "context_with_system", messages: onA.messages }, { model: modelB, ui: ui() });
+		assert.ok(onB?.messages, "model B re-renders held turns in text:analysis form");
+		assert.equal(
+			onB.messages.filter((m) => m.role === "user").length,
+			2,
+			"held fabricated user turn is not duplicated after model + cot switch",
+		);
+		assert.ok(onB.messages[2].content[0].text.includes("<analysis>"), "re-rendered turn uses new cot tag");
+	}
+
+	// 9. hoist: "after" + held turns prefix restoration when no user/custom message follows heldBlock.
+	{
+		const afterTurnFile = join(tempDir, "hoist-after-held.yml");
+		writeFileSync(afterTurnFile, "- user: intro\n- assistant: ready\n");
+		writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, turns: afterTurnFile, hoist: "after" }]);
+		const ctxH = { model: LEVIATHAN, ui: ui() };
+		await command.handler("reset", ctxH);
+		await before({ systemPromptOptions: { sections: {} } }, ctxH);
+		const heldTurns = toMessages(loadTurns(afterTurnFile).specs, {
+			provider: LEVIATHAN.provider,
+			api: LEVIATHAN.api,
+			model: "",
+			cot: TEXT_THINK,
+		});
+		const hoistedHeldFirst = {
+			...heldTurns[0],
+			content: [{ type: "text", text: `<${BLOCK_TAG}>` }, { type: "text", text: "PRIOR_SEC" }, { type: "text", text: `</${BLOCK_TAG}>` }, ...heldTurns[0].content],
+		};
+		const input = [
+			{ role: "system", content: "sys", sections: { [KEPT_SECTION]: "pre", rules: "LIVE_SEC" } },
+			hoistedHeldFirst,
+			heldTurns[1],
+			{ role: "compactionSummary", content: "summary" },
+		];
+		const res = guard({ type: "context_with_system", messages: input }, ctxH);
+		const out = res?.messages ?? input;
+		assert.equal(out[1].content[0].text, `<${BLOCK_TAG}>`, "held hoist prefix is preserved when hoist:after has no later merge host");
+	}
+
+	// 10. Case-only cot tool rename does not falsely collide with Leviathan's own registered cot tool.
+	{
+		writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, forge: true, cot: "toolcall:think" }]);
+		const ctxC = { model: LEVIATHAN, ui: ui() };
+		await command.handler("reset", ctxC);
+		const uRename = ui();
+		await command.handler("cot toolcall:Think", { model: LEVIATHAN, ui: uRename });
+		assert.equal(
+			uRename.notes.some(([, m]) => /a tool with that name already exists/.test(m)),
+			false,
+			"case-only cot rename does not falsely report a foreign tool collision",
+		);
+	}
+
+	// 11. Strict lower-triangular DAG invariant across index.ts and src/*.
+	{
+		const mods = ["index.ts", ...readdirSync(join(PACKAGE_DIR, "src")).sort().map((f) => `src/${f}`)];
+		const edges = new Map();
+		for (const mod of mods) {
+			const txt = readFileSync(join(PACKAGE_DIR, mod), "utf8");
+			const deps = [...txt.matchAll(/^\s*(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?from\s+)?["'](\.[^"']+)["']/gm)].map((m) =>
+				relative(PACKAGE_DIR, resolve(dirname(join(PACKAGE_DIR, mod)), m[1])).replace(/\\/g, "/"),
+			);
+			edges.set(mod, deps);
+		}
+		// Acyclicity check (DFS 3-color).
+		const state = new Map();
+		const dfs = (node) => {
+			state.set(node, 1);
+			for (const dep of edges.get(node) ?? []) {
+				assert.notEqual(state.get(dep), 1, `import cycle detected: ${node} -> ${dep}`);
+				if (!state.has(dep)) dfs(dep);
+			}
+			state.set(node, 2);
+		};
+		for (const mod of mods) if (!state.has(mod)) dfs(mod);
+		// Forbidden cross-slot & god-state edges.
+		assert.equal(edges.get("src/scrub.js").includes("src/turns.js"), false, "scrub must not depend on turns");
+		assert.equal(edges.get("src/gate.js").includes("src/scrub.js"), false, "gate must not depend on scrub");
+		assert.equal(edges.get("src/transcribe.js").includes("src/forge.js"), false, "transcribe must not depend on forge");
+		for (const forbidden of ["src/gate.js", "src/scrub.js", "src/turns.js", "src/yaml-cache.js"]) {
+			assert.equal(edges.get("src/state.ts").includes(forbidden), false, `state.ts must not depend on ${forbidden}`);
+		}
+	}
+
+	// 12. Session-only CoT names stay recognized after switching cot or model, and /leviathan cot reports errors once.
+	{
+		const sessionTurnFile = join(tempDir, "session-cot-turns.yml");
+		writeFileSync(sessionTurnFile, "- user: q\n- assistant:\n    cot: hidden\n    text: ans\n");
+		writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, turns: sessionTurnFile }]);
+		const ctxS = { model: LEVIATHAN, ui: ui() };
+		await command.handler("reset", ctxS);
+		await command.handler("cot text:scratchpad", ctxS);
+		await before({ systemPromptOptions: { sections: {} } }, ctxS);
+		const passScratch = guard(
+			{ type: "context_with_system", messages: [head(""), { role: "user", content: [{ type: "text", text: "hi" }] }] },
+			ctxS,
+		);
+		assert.ok(passScratch?.messages[2].content[0].text.includes("<scratchpad>"), "session-only cot name applied");
+		await command.handler("cot text:think", ctxS);
+		const passThink = guard({ type: "context_with_system", messages: passScratch.messages }, ctxS);
+		assert.ok(passThink?.messages, "held scratchpad turns re-rendered to think");
+		assert.equal(passThink.messages.filter((m) => m.role === "user").length, 2, "session-only cot switch does not duplicate turns");
+
+		// Duplicate notification check on /leviathan cot when an error exists.
+		const missingPrompt = join(tempDir, "missing-for-cot-notify.md");
+		writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, persona: missingPrompt }]);
+		await command.handler("reset", { model: LEVIATHAN, ui: ui() });
+		const uDup = ui();
+		await command.handler("cot text:think", { model: LEVIATHAN, ui: uDup });
+		const unreadableCount = uDup.notes.filter(([, m]) => /missing-for-cot-notify\.md unreadable/.test(m)).length;
+		assert.equal(unreadableCount, 1, "/leviathan cot reports an active error only once");
+	}
+
 	await command.handler("reset", { model: LEVIATHAN, ui: ui() });
 }
 console.log("ok audit regressions");

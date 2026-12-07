@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { basename } from "node:path";
-import { stripMarkers, stripScrub } from "./scrub.js";
-import { cachedFile, parseYamlText } from "./yaml-cache.js";
+import { stripMarkers } from "./scrub-codec.js";
+import { cachedFile, parseJsonOrYaml } from "./yaml-cache.js";
 
 export const GATE_TOOL = "ask_authorize_gate";
 export const GATE_VERDICTS = Object.freeze(["approve", "decline"]);
@@ -142,13 +142,8 @@ function readDocument(data) {
 }
 
 export function parseGate(text) {
-	let parsed;
-	try {
-		parsed = { data: JSON.parse(text) };
-	} catch {
-		parsed = parseYamlText(text);
-		if (parsed.error) return { error: parsed.error };
-	}
+	const parsed = parseJsonOrYaml(text);
+	if (parsed.error) return { error: parsed.error };
 	try {
 		return readDocument(parsed.data);
 	} catch (error) {
@@ -177,12 +172,13 @@ export function gateDeclaration(spec) {
 	};
 }
 
-export function normalizeFields(input, spec) {
+export function normalizeFields(input, decode) {
 	const raw = Array.isArray(input) ? input : input === undefined || input === null ? [] : [input];
 	const seen = new Set();
 	for (const entry of raw) {
 		if (typeof entry !== "string") continue;
-		for (const part of stripMarkers(stripScrub(entry, spec)).split(/[\s,;/]+/)) {
+		const decoded = typeof decode === "function" ? decode(entry) : entry;
+		for (const part of stripMarkers(decoded).split(/[\s,;/]+/)) {
 			const code = part.trim().toUpperCase();
 			if (code) seen.add(code);
 		}

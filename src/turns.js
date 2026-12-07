@@ -1,9 +1,6 @@
 import { basename } from "node:path";
 import { cotPair, cotText, pairId, zeroUsage } from "./cot.js";
-import { cachedFile, parseYamlDocuments, parseYamlText } from "./yaml-cache.js";
-
-// Re-export for src/scrub.js without modifying it.
-export { cachedFile, parseYamlText };
+import { cachedFile, parseYamlDocuments } from "./yaml-cache.js";
 
 const KEYS = ["user", "assistant", "result"];
 const TAKES = { user: ["text"], assistant: ["text", "cot", "call"] };

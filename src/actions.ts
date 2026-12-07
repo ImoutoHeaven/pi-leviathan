@@ -13,15 +13,15 @@ import {
 	SLOTS,
 	SWITCHES,
 } from "./config.js";
+import { buildDecision, syncForced } from "./decision.ts";
 import { GATE_TOOL } from "./gate.js";
 import {
-	buildDecision,
 	forgetDelivery,
 	hasModel,
+	resolveSessionOverride,
 	setAnswer,
 	slotValue,
 	syncChannel,
-	syncForced,
 	updateStatus,
 	type Decision,
 	type Settings,
@@ -46,8 +46,7 @@ export function configure(s: State, ctx: any, name: string, value: string): { ok
 	if (assignment.key === "gate" && assignment.value !== false) s.blocked.delete(GATE_TOOL);
 	const key = modelKey(ctx.model);
 	const { config } = loadConfig(configPath(), PACKAGE_DIR);
-	const inheritBefore = s.override?.settings.inherit ?? config.inherit;
-	const governedBefore = Boolean(s.override) && (inheritBefore === "tree" || applies(s.override!, key));
+	const { governed: governedBefore } = resolveSessionOverride(s.override, config.inherit, key);
 	const settings: Settings = governedBefore
 		? { ...(s.override?.settings ?? {}) }
 		: s.override?.settings.inherit !== undefined
@@ -59,11 +58,11 @@ export function configure(s: State, ctx: any, name: string, value: string): { ok
 	const answerKey =
 		inheritAfter === "tree" ? "*" : s.override && s.override.key !== "*" && applies(s.override, key) ? s.override.key : key;
 	setAnswer(s, Object.keys(settings).length > 0 ? { key: answerKey, settings } : null);
+	s.reported.clear();
 	if (assignment.key === "cot") {
 		s.decision = null;
 		s.blocked.delete(buildDecision(s, ctx).cotForm.name);
 	}
-	s.reported.clear();
 	forgetDelivery(s);
 	reapply(s, ctx);
 	if (assignment.value === undefined) return { ok: true, message: `${assignment.key} default (config)` };
@@ -102,10 +101,7 @@ export function remember(s: State, ctx: any): { ok: boolean; message: string } {
 	const parsed = parseConfig(text, dirname(path));
 	if (parsed.error) return { ok: false, message: `${path}: ${parsed.error}` };
 	const data = JSON.parse(text);
-	const scope = s.override?.settings.inherit ?? parsed.config.inherit;
-	const tree = scope === "tree";
-	const governed = Boolean(s.override) && (tree || applies(s.override!, modelKey(ctx.model)));
-	const s0: Settings = governed ? s.override!.settings : {};
+	const { scope, governed, settings: s0 } = resolveSessionOverride(s.override, parsed.config.inherit, modelKey(ctx.model));
 	const applied = resolve(parsed.config, ctx?.model, s0);
 	const matched = applied.ruleIndex >= 0 ? parsed.config.rules[applied.ruleIndex] : null;
 	const spelled = applied.ruleIndex >= 0 ? (data.rules ?? [])[applied.ruleIndex] ?? {} : {};
@@ -215,8 +211,7 @@ export function panel(s: State, ctx: any) {
 	const current = buildDecision(s, ctx);
 	updateStatus(s, ctx, current);
 	const inherited = decode(process.env[ENV_NAME], { ppid: process.ppid, pid: process.pid });
-	const settings = s.override?.settings ?? {};
-	const governed = Boolean(s.override) && (current.inherit === "tree" || applies(s.override, current.key));
+	const { governed, settings } = resolveSessionOverride(s.override, current.inherit, current.key);
 	const rows: string[][] = [["model", hasModel(ctx) ? modelLabel(current.key) : "(none)"]];
 	const describe = (slot: string) => {
 		const value = slotValue(current, slot);

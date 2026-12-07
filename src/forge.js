@@ -5,6 +5,7 @@ import {
 	failedStop,
 	findLiveCotCall,
 	isCotCall,
+	isSameModel,
 	mergeCotPieces,
 	ownCot,
 	pairId,
@@ -17,12 +18,7 @@ import {
 	withFence,
 } from "./cot.js";
 
-export { ownCot };
-
-// Mirrors Pi's exact same-model check in pi-ai/dist/api/transform-messages.js.
-export function isSameModel(message, live) {
-	return message?.provider === live?.provider && message?.api === live?.api && message?.model === live?.id;
-}
+export { isSameModel, ownCot };
 
 export function forgeOne(message, live, spec, index = 0, names = [spec?.name]) {
 	if (message?.role !== "assistant" || !Array.isArray(message.content)) return null;

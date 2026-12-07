@@ -6,6 +6,7 @@ import {
 	findLiveCotCall,
 	isCotCall,
 	isCotPairMessage,
+	isSameModel,
 	mergeCotPieces,
 	pairId,
 	splitThinking,
@@ -15,7 +16,6 @@ import {
 	visibleTail,
 	withFence,
 } from "./cot.js";
-import { isSameModel } from "./forge.js";
 
 const NUL = "\u0000";
 
@@ -83,6 +83,15 @@ function resolveOptions(options) {
 	return { mode, live, forge };
 }
 
+function extractTurnReasoning(message, names, { mode, live, forge }, alreadyExtracted) {
+	const isForeign = Boolean(live && !isSameModel(message, live));
+	const useThinking = !isForeign || forge;
+	const { thinking, plaintext, interior, tail } = alreadyExtracted
+		? { ...splitThinking(message, names), interior: "", tail: visibleTail(message) }
+		: splitTurn(message, names);
+	return { thinkingPart: resolveThinkingPart(thinking, plaintext, mode, useThinking), interior, tail };
+}
+
 export function transcribeOne(message, spec, names, index = 0, options = {}) {
 	if (message?.role !== "assistant" || !Array.isArray(message.content)) return message;
 	if (failedStop(message)) return message;
@@ -95,14 +104,7 @@ export function transcribeOne(message, spec, names, index = 0, options = {}) {
 		return content.length === 0 ? [] : scrubEnvelope(message, content);
 	}
 
-	const { mode, live, forge } = resolveOptions(options);
-	const isForeign = Boolean(live && !isSameModel(message, live));
-	const useThinking = !isForeign || forge;
-	const alreadyExtracted = message.forgedCot === true;
-	const { thinking, plaintext, interior, tail } = alreadyExtracted
-		? { ...splitThinking(message, names), interior: "", tail: visibleTail(message) }
-		: splitTurn(message, names);
-	const thinkingPart = resolveThinkingPart(thinking, plaintext, mode, useThinking);
+	const { thinkingPart, interior, tail } = extractTurnReasoning(message, names, resolveOptions(options), message.forgedCot === true);
 
 	if (spec.form === "toolcall") {
 		const liveIdx = findLiveCotCall(message.content, names);
@@ -154,13 +156,12 @@ export function transcribeHistory(messages, spec, names, options = {}) {
 		const message = messages[index];
 		const pair = afterCotPair(messages, index, names) ? out[out.length - 2] : null;
 		if (pair && message?.role === "assistant" && Array.isArray(message.content)) {
-			const isForeign = Boolean(live && !isSameModel(message, live));
-			const useThinking = !isForeign || forge;
-			const alreadyExtracted = message.model === "" || message.forgedCot === true;
-			const { thinking, plaintext, interior, tail } = alreadyExtracted
-				? { ...splitThinking(message, names), interior: "", tail: visibleTail(message) }
-				: splitTurn(message, names);
-			const thinkingPart = resolveThinkingPart(thinking, plaintext, mode, useThinking);
+			const { thinkingPart, interior, tail } = extractTurnReasoning(
+				message,
+				names,
+				{ mode, live, forge },
+				message.model === "" || message.forgedCot === true,
+			);
 			const cot = mergeCotPieces([thinkingPart, interior]);
 			const updatedPair = cot ? mergeIntoPair(pair, cot, names) : null;
 			const nextPair =

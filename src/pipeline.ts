@@ -1,79 +1,32 @@
 import { basename } from "node:path";
 import { beatClear, beatHistory } from "./beat.js";
+import { buildDecision, syncForced } from "./decision.ts";
 import { forgeHistory } from "./forge.js";
 import { canHoist, hoistSections, splitHoistPrefix } from "./hoist.js";
-import { guidanceAligned, personaAligned, personaWitness, scrubMessages, scrubText } from "./scrub.js";
+import { scrubMessages, scrubText } from "./scrub.js";
 import {
-	buildDecision,
 	forgetDelivery,
 	hasModel,
 	noteDelivery,
 	report,
-	syncForced,
 	type CotForm,
 	type Decision,
 	type State,
 	type TurnSpec,
 } from "./state.ts";
+import { applySystemPrompt, cotPromptText, headText, leadingSystem, stripStockPreamble } from "./system-prompt.ts";
 import { calledTools, missingTurnTool, readActiveTools, unusableTool } from "./tools.ts";
 import { transcribeHistory } from "./transcribe.js";
 import { toMessages } from "./turns.js";
 
 const VIRTUAL_MODEL_API = "pi-virtual";
-const PREAMBLE = "preamble";
-const STOCK_PREAMBLE =
-	"You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.";
-
-function headText(content: any) {
-	if (typeof content === "string") return content;
-	if (!Array.isArray(content)) return undefined;
-	if (!content.every((block) => block?.type === "text" && typeof block.text === "string")) return undefined;
-	return content.length === 1 ? content[0].text : content.map((block) => block.text).join("\n");
-}
-
-function leadingSystem(messages: any[]) {
-	for (let i = 0; i < messages.length; i++) if (messages[i]?.role === "system") return i;
-	return -1;
-}
-
-function withoutSection(message: any, name: string) {
-	const kept = { ...message.sections };
-	delete kept[name];
-	if (Object.keys(kept).length === 0) {
-		const rest = { ...message };
-		delete rest.sections;
-		return rest;
-	}
-	return { ...message, sections: kept };
-}
-
-function stripStockPreamble(messages: any[], enabled: boolean) {
-	if (!enabled) return undefined;
-	let next;
-	for (let i = 0; i < messages.length; i++) {
-		const message = messages[i];
-		const sections = message?.sections;
-		if (message?.role !== "system" || !sections || sections[PREAMBLE] !== STOCK_PREAMBLE) continue;
-		next ??= messages.slice();
-		next[i] = withoutSection(message, PREAMBLE);
-	}
-	return next;
-}
-
-function cotPromptText(cot: CotForm): string {
-	if (cot.form === "toolcall") {
-		return `Reasoning format: call the \`${cot.name}\` tool with the whole reasoning step as its \`thought\` string argument, then write the reply after the tool result. Do not restate that reasoning as text and do not write a reasoning tag.`;
-	}
-	return `Reasoning format: write each reasoning step as \`<${cot.name}>\` reasoning \`</${cot.name}>\` at the head of the reply, then the reply after the closing tag. Do not use any other reasoning tag.`;
-}
-
-function cotPromptPlace(existing: string, block: string, spec: any) {
-	if (guidanceAligned(block, existing, spec)) return undefined;
-	return existing ? `${existing}\n\n${block}` : block;
-}
 
 function sameMessage(a: any, b: any) {
 	return a !== undefined && JSON.stringify(a) === JSON.stringify(b);
+}
+
+function sameBlock(a: any[], b: any[]) {
+	return a.length === b.length && a.every((item, k) => sameMessage(item, b[k]));
 }
 
 function matchHeld(messages: any[], at: number, candidate: any[], spec: any) {
@@ -99,25 +52,65 @@ function matchHeld(messages: any[], at: number, candidate: any[], spec: any) {
 	return null;
 }
 
+function candidateTurnBlocks(
+	specs: TurnSpec[],
+	ctx: any,
+	current: Decision,
+	effectiveCot: CotForm,
+	messages: any[],
+	firstNonSystem: number,
+) {
+	// Clear `model` so pi's transformMessages normalizes synthetic tool-call IDs across all providers.
+	const liveStamp = { provider: ctx?.model?.provider, api: ctx?.model?.api, model: "" };
+	const stamps: Array<{ provider: any; api: any; model: any }> = [liveStamp];
+	const addStamp = (stamp: { provider: any; api: any; model: any }) => {
+		for (const existing of stamps) {
+			if (existing.provider === stamp.provider && existing.api === stamp.api && existing.model === stamp.model) return;
+		}
+		stamps.push(stamp);
+	};
+	if (ctx?.model?.id) addStamp({ provider: ctx.model.provider, api: ctx.model.api, model: ctx.model.id });
+	const firstAssistant = messages.slice(firstNonSystem).find((m) => m?.role === "assistant");
+	if (firstAssistant) {
+		addStamp({ provider: firstAssistant.provider, api: firstAssistant.api, model: firstAssistant.model });
+	}
+
+	const cots: CotForm[] = [effectiveCot];
+	const addCot = (cot: CotForm) => {
+		if (!cots.some((c) => c.form === cot.form && c.name === cot.name)) cots.push(cot);
+	};
+	addCot(current.cotForm);
+	for (const name of current.cotNames) {
+		addCot({ form: "text", name });
+		addCot({ form: "toolcall", name });
+	}
+
+	const live = toMessages(specs, { ...liveStamp, cot: effectiveCot });
+	const forms: any[][] = [live];
+	for (const stamp of stamps) {
+		for (const cot of cots) {
+			if (stamp === liveStamp && cot === effectiveCot) continue;
+			const rendered = toMessages(specs, { ...stamp, cot });
+			if (!forms.some((existing) => sameBlock(existing, rendered))) forms.push(rendered);
+		}
+	}
+	return { live, forms };
+}
+
 function extractHeldTurns(s: State, ctx: any, current: Decision, effectiveCot: CotForm, messages: any[]) {
-	const empty = { work: messages, heldBlock: null as any[] | null, heldHoistPrefix: null as any[] | null, fabricatedAt: 0, fabricatedSkip: 0, heldShape: true };
+	const empty = {
+		work: messages,
+		heldBlock: null as any[] | null,
+		heldHoistPrefix: null as any[] | null,
+		fabricatedAt: 0,
+		fabricatedSkip: 0,
+		heldShape: true,
+	};
 	if (!current.turns) return empty;
 	const firstNonSystem = messages.findIndex((m) => m?.role !== "system");
 	if (firstNonSystem < 0) return empty;
 
-	const render = (cot: CotForm) =>
-		toMessages(current.turns as TurnSpec[], {
-			provider: ctx?.model?.provider,
-			api: ctx?.model?.api,
-			model: ctx?.model?.id,
-			cot,
-		});
-	const live = render(effectiveCot);
-	const forms: any[][] = [live];
-	if (current.cotForm.form === "toolcall") {
-		const alternate = render(effectiveCot.form === "text" ? current.cotForm : { form: "text", name: current.cotForm.name });
-		if (alternate.length !== live.length || !alternate.every((item, k) => sameMessage(item, live[k]))) forms.push(alternate);
-	}
+	const { live, forms } = candidateTurnBlocks(current.turns as TurnSpec[], ctx, current, effectiveCot, messages, firstNonSystem);
 
 	let match: any[] | null = null;
 	let heldHoistPrefix: any[] | null = null;
@@ -191,83 +184,13 @@ function injectTurns(
 	const block = toMessages(specs, {
 		provider: ctx?.model?.provider,
 		api: ctx?.model?.api,
-		model: ctx?.model?.id,
+		model: "",
 		cot: effectiveCot,
 	});
 	const out = base === messages ? messages.slice() : base;
 	const at = out.findIndex((message) => message?.role !== "system");
 	out.splice(at, 0, ...block);
 	return { messages: out, injected: true, spliced: block.length, at };
-}
-
-function applySystemPrompt(
-	s: State,
-	ctx: any,
-	current: Decision,
-	block: string,
-	marked: any[],
-	work: any[],
-	next: any[] | undefined,
-	forced: boolean,
-) {
-	let delivered = false;
-	let prompted = false;
-	if (!(current.text || block) || forced) return { next, delivered, prompted };
-
-	const at = leadingSystem(marked);
-	const target = at < 0 ? undefined : next === undefined ? marked[at] : next[at];
-	const existing = target ? headText(target.content) : undefined;
-	const label = current.text ? basename(current.persona as string) : "cotprompt";
-	if (existing === undefined) {
-		report(
-			s,
-			ctx,
-			at < 0
-				? `${label} is not delivered (the transcript carries no system message)`
-				: `${label} is not delivered (the leading system message takes no text blocks)`,
-			"warning",
-		);
-		return { next: marked === work ? undefined : marked, delivered, prompted };
-	}
-
-	let content = existing;
-	let sections = target.sections;
-	if (current.text) {
-		const prefix = block ? `${current.text}\n\n${block}` : current.text;
-		if (personaAligned(prefix, existing, current.scrub)) {
-			content = existing;
-		} else {
-			const seen = personaWitness(current.text, existing, current.scrub);
-			if (seen !== undefined) {
-				const splitAt = current.text.length;
-				content = block ? scrubText(`${seen.slice(0, splitAt)}\n\n${block}${seen.slice(splitAt)}`, current.scrub) : existing;
-			} else {
-				content = existing ? `${prefix}\n\n${existing}` : prefix;
-			}
-		}
-		prompted = block !== "";
-		delivered = true;
-	} else if (block) {
-		if (sections && typeof sections[PREAMBLE] === "string") {
-			const written = cotPromptPlace(sections[PREAMBLE], block, current.scrub);
-			if (written !== undefined) sections = { ...sections, [PREAMBLE]: written };
-		} else {
-			const written = cotPromptPlace(content, block, current.scrub);
-			if (written !== undefined) content = written;
-		}
-		prompted = true;
-	}
-
-	const resections = sections !== target.sections;
-	if (content !== existing || resections) {
-		next ??= marked.slice();
-		next[at] = {
-			...target,
-			...(content !== existing ? { content } : {}),
-			...(resections ? { sections } : {}),
-		};
-	}
-	return { next, delivered, prompted };
 }
 
 function finishScrub(
@@ -430,7 +353,8 @@ export function handleContextWithSystem(s: State, event: any, ctx: any) {
 			const reinsertAt = out.findIndex((m) => m?.role !== "system");
 			const insertPos = reinsertAt < 0 ? out.length : reinsertAt;
 			out.splice(insertPos, 0, ...heldBlock);
-			if (heldHoistPrefix && (!current.hoist || forced || !canHoist(out, 0))) {
+			const hoistSpec = { at: insertPos, skip: current.hoist === "after" ? heldBlock.length : 0 };
+			if (heldHoistPrefix && (!current.hoist || forced || !canHoist(out, 0, hoistSpec))) {
 				out[insertPos] = { ...heldBlock[0], content: [...heldHoistPrefix, ...heldBlock[0].content] };
 			}
 			next = out;

@@ -1,4 +1,5 @@
 import { SETTINGS_KEYS, SLOTS } from "./config.js";
+import { slotValue } from "./state.ts";
 
 export type CommandHooks = {
 	reset: (ctx: any) => any;
@@ -70,8 +71,7 @@ export function registerCommands(pi: any, hooks: CommandHooks) {
 			if (first === "reset") {
 				const current = hooks.reset(ctx);
 				const said = SLOTS.map((slot) => {
-					const resolved =
-						current[slot === "turns" ? "turnsSpec" : slot === "scrub" ? "scrubSpec" : slot === "gate" ? "gateSpec" : slot];
+					const resolved = slotValue(current, slot);
 					if (resolved === true) return `${slot} on`;
 					if (resolved === false) return `${slot} off`;
 					return `${slot} ${resolved}`;

@@ -605,8 +605,9 @@ The `turns` file is a single YAML sequence where each item defines one message u
 
 `assistant` also accepts a plain string as shorthand for `{ text }`. When `cot` is present on an
 assistant item, it is formatted ahead of `text` using the model's resolved `cot` slot (`text:<tag>`
-or `toolcall:<name>`) and stamped with the live model so Pi treats the turn as native history. The
-sequence must start with `user`, every `call` must be followed immediately by one `result`, and any
+or `toolcall:<name>`) and stamped with the live `provider`/`api` and an empty `model` (`""`) so Pi's
+`transformMessages` normalizes synthetic tool-call IDs across all providers without provider-specific
+branching. The sequence must start with `user`, every `call` must be followed immediately by one `result`, and any
 invalid item rejects the entire file, logs once, marks `!` in the footer, and leaves `persona`
 intact. `call.arguments` must be a JSON object and defaults to `{}` when omitted. Acyclic shared
 aliases are accepted; cycles and non-JSON YAML values reject the file.
@@ -652,22 +653,27 @@ gate validates its own key sets, the code shape, the verdicts, the template slot
 ## Files
 
 - `index.ts`: Pi extension entry point wiring lifecycle hooks and `/leviathan` commands.
-- `src/yaml-cache.js`: shared YAML parser and byte-keyed file cache.
+- `src/yaml-cache.js`: shared YAML/JSON parser and byte-keyed file cache.
 - `src/config.js`: `leviathan.json` parser, validation, rule matcher, shipped-rule path resolution, and layer resolver.
 - `src/hoist.js`: the `hoist` layout — section extraction and the leading `<system_context>` block.
 - `src/beat.js`: `[turn <position>]` marker stamping and clearing.
-- `src/cot.js`: `cot` formatting, `cotPair` construction, and fence parsing primitives.
+- `src/cot.js`: `cot` formatting, `isSameModel`, `cotPair` construction, and fence parsing primitives.
+- `src/scrub-codec.js`: scrub markers, frame syntax, grapheme segmenter, and simple marker/replace actions.
+- `src/scrub-generated.js`: deterministic `delimiter`/`prandom` payload compiler and multi-reading grapheme eligibility walk.
 - `src/channel.js`: `PI_LEVIATHAN` cross-process payload encoding and PID checks.
-- `src/commands.ts`: `/leviathan` slash command and argument completions.
 - `src/forge.js`: cross-model chain-of-thought refilling and prefix-stability check.
 - `src/transcribe.js`: `transcribe` writer (`true` and `"strict"`) and envelope/signature scrubbing.
 - `src/turns.js`: YAML turn-file parser and message builder.
-- `src/scrub.js`: rule-file parser, the seven actions, and the outbound rewrite with its inverse.
 - `src/gate.js`: `gate.yml` parser, the declaration it builds, and the `ask_authorize_gate` rulings.
-- `src/state.ts`: extension state, process-answer mirror, decision builder, and status/delivery tracking.
+- `src/scrub.js`: rule-file parser, scanner, outbound rewrite, and frame inverse (`stripScrub`).
+- `src/scrub-align.js`: forward identity witnesses for `persona` and `cotprompt` under `scrub`.
+- `src/state.ts`: extension state, process-answer mirror, override scoping, and status/delivery tracking.
+- `src/commands.ts`: `/leviathan` slash command and argument completions.
+- `src/decision.ts`: cross-slot decision builder and forced-prompt synchronization.
+- `src/system-prompt.ts`: leading system message projection, stock preamble stripping, and `cotprompt` placement.
 - `src/tools.ts`: gate and cot tool registration, active tool synchronization, and turn preflight checks.
 - `src/actions.ts`: `reapply`, `configure`, `remember`, `reset`, and status panel formatting.
-- `src/pipeline.ts`: `context_with_system` request pipeline and forced-prompt synchronization.
+- `src/pipeline.ts`: `context_with_system` request pipeline and held-turn orchestration.
 - `rules/`: pre-shipped default files (`prompt.md`, `turn0.yml`, `scrub.yml`, `gate.yml`) used when
   `persona`, `turns`, `scrub`, or `gate` is `true`.
 

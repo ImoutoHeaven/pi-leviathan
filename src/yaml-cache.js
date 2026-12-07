@@ -27,6 +27,14 @@ export function parseYamlText(text) {
 	}
 }
 
+export function parseJsonOrYaml(text) {
+	try {
+		return { data: JSON.parse(text) };
+	} catch {
+		return parseYamlText(text);
+	}
+}
+
 export function parseYamlDocuments(text) {
 	if (!YAML) return { error: MISSING };
 	let documents;

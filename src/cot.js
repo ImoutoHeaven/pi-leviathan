@@ -1,5 +1,10 @@
 export const COT_ACK = "OK";
 
+// Mirrors Pi's exact same-model check in pi-ai/dist/api/transform-messages.js.
+export function isSameModel(message, live) {
+	return message?.provider === live?.provider && message?.api === live?.api && message?.model === live?.id;
+}
+
 const PAIR_PREFIX = "cot_";
 const STANDALONE_PAIR_PREFIX = "cot_s_";
 const NUL = "\u0000";

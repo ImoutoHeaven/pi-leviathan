@@ -4,15 +4,10 @@ import { clearOverride, configure, panel, reapply, remember } from "./src/action
 import { decode, ENV_NAME } from "./src/channel.js";
 import { registerCommands } from "./src/commands.ts";
 import { configPath, DEFAULT_GATE, loadConfig, PACKAGE_DIR, RULES_DIR } from "./src/config.js";
+import { releaseForced } from "./src/decision.ts";
 import { GATE_TOOL, loadGate } from "./src/gate.js";
 import { handleContextWithSystem } from "./src/pipeline.ts";
-import {
-	createState,
-	forgetDelivery,
-	readProcessAnswer,
-	releaseForced,
-	writeProcessAnswer,
-} from "./src/state.ts";
+import { createState, forgetDelivery, readProcessAnswer, writeProcessAnswer } from "./src/state.ts";
 import { declareGate } from "./src/tools.ts";
 
 export default function leviathan(pi: ExtensionAPI) {
@@ -29,6 +24,7 @@ export default function leviathan(pi: ExtensionAPI) {
 
 	pi.on("session_start", (_event, ctx) => {
 		s.blocked.clear();
+		s.seenCotNames.clear();
 		releaseForced(s);
 		s.options = null;
 		s.request = null;
