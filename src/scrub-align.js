@@ -206,21 +206,24 @@ export function personaWitness(persona, head, spec) {
 	);
 }
 
-export function guidanceAligned(block, existing, spec) {
+export function guidanceWitness(block, existing, spec) {
 	const said = String(block ?? "");
 	const head = String(existing ?? "");
 	const tail = (value) => value === said || value.endsWith(`\n\n${said}`);
-	if (tail(head)) return true;
-	if (!spec) return false;
+	if (tail(head)) return head;
+	if (!spec) return undefined;
 	const projected = scrubText(said, spec);
-	if (projected === head || head.endsWith(`\n\n${projected}`)) return true;
-	return (
-		witnessedBy(
-			head,
-			spec,
-			separatorStarts(head),
-			(view, position) => `${view.slice(0, position)}\n\n${said}`,
-			(r0, r1, position) => [Math.min(r0, position), Math.min(r1, position)],
-		) !== undefined
+	if (projected === head) return said;
+	if (head.endsWith(`\n\n${projected}`)) return `${head.slice(0, -projected.length)}${said}`;
+	return witnessedBy(
+		head,
+		spec,
+		separatorStarts(head),
+		(view, position) => `${view.slice(0, position)}\n\n${said}`,
+		(r0, r1, position) => [Math.min(r0, position), Math.min(r1, position)],
 	);
+}
+
+export function guidanceAligned(block, existing, spec) {
+	return guidanceWitness(block, existing, spec) !== undefined;
 }

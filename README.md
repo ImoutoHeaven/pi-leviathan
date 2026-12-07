@@ -1,6 +1,6 @@
 # pi-leviathan
 
-`pi-leviathan` configures twelve independent per-model slots in Pi:
+`pi-leviathan` configures fourteen independent per-model slots in Pi:
 
 - `persona` prepends text to the system prompt
 - `gate` declares the `ask_authorize_gate` tool
@@ -14,6 +14,8 @@
 - `hoist` moves the wrapped prompt sections out of the leading system message and into the first turn
 - `prune` withdraws matched non-managed tools from the active tool loadout
 - `sections` removes, sets, prepends, or appends named `SystemMessage.sections` entries at request time
+- `emit` wraps visible assistant text blocks in a `text:<tag>` fence (default `text:output`) without modifying reasoning or tool calls
+- `emitprompt` states the visible output tag format in the system prompt
 
 Each slot switches on or off independently. A model can run `forge` alone, or pair `persona` and `gate`
 while leaving `turns` off. Every switch defaults to `false`, so installing the extension without a
@@ -56,7 +58,9 @@ Start from `leviathan.example.json`:
 		"cotprompt": false,
 		"hoist": false,
 		"prune": false,
-		"sections": false
+		"sections": false,
+		"emit": false,
+		"emitprompt": false
 	},
 	"inherit": "keyed",
 	"rules": [
@@ -117,6 +121,8 @@ the built-in record.
 | `hoist` | `false`, `true`, `"before"`, or `"after"` | Moves the wrapped prompt sections out of the leading system message into the first turn, leaving the head with the kept section and its own text. With `turns` also on, `true` / `"before"` places the block on the first fabricated user turn ahead of `turns`, while `"after"` places it on the first real user or custom turn after `turns` |
 | `prune` | `false`, `true`, or a path | Withdraws matched non-managed tools from the active tool loadout (`setActiveTools`). `true` selects the shipped `prune.yml`; relative paths resolve against the config file's directory |
 | `sections` | `false`, `true`, or a path | Removes, sets, prepends, or appends named `SystemMessage.sections` entries before `hoist` and `scrub`. `true` selects the shipped `sections.yml`; relative paths resolve against the config file's directory |
+| `emit` | `false`, `true`, or `text:<tag>` | Wraps visible assistant text (excluding reasoning fences, `thinking` blocks, and tool calls) in `<tag>...</tag>` at request time without touching the session transcript. `true` resolves to `text:output`; `toolcall:` is rejected |
+| `emitprompt` | `false` or `true` | Writes a plain-text output format instruction for the resolved `emit` tag (defaulting to `output` when `emit` is `false`), placed alongside `cotprompt` after the persona or preamble |
 
 Each slot resolves independently down four layers and records which layer answered:
 
@@ -124,7 +130,7 @@ Each slot resolves independently down four layers and records which layer answer
 session  ->  the first matching rule  ->  the file's default  ->  the built-in record
 ```
 
-A rule that sets only `gate` leaves the other eleven slots to `default` and the built-in record, and
+A rule that sets only `gate` leaves the other thirteen slots to `default` and the built-in record, and
 changing `default.forge` leaves every other slot untouched.
 
 ### hoist
@@ -579,8 +585,10 @@ answer for every model in the process tree.
 | `/leviathan hoist on\|off\|before\|after\|default` | Lay the request out with the wrapped sections in the first turn (`on`/`before` leads `turns`, `after` follows `turns`), or leave the whole prompt at the head |
 | `/leviathan prune on\|off\|<path>\|default` | Withdraw matched non-managed tools using `prune.yml`, a custom rule file, or leave the loadout unchanged |
 | `/leviathan sections on\|off\|<path>\|default` | Transform `SystemMessage.sections` using `sections.yml`, a custom rule file, or leave sections unchanged |
+| `/leviathan emit on\|off\|text:<tag>\|default` | Wrap visible assistant text in `<tag>...</tag>` (`on` selects `text:output`), or leave replies unwrapped |
+| `/leviathan emitprompt on\|off\|default` | State the visible output tag format in the system prompt, or leave it out |
 | `/leviathan inherit keyed\|tree\|none` | Set child-process inheritance scope |
-| `/leviathan remember` | Prepend this model's complete twelve-slot record to `leviathan.json` and apply it |
+| `/leviathan remember` | Prepend this model's complete fourteen-slot record to `leviathan.json` and apply it |
 | `/leviathan reset` | Clear session overrides and resolve from `leviathan.json` again |
 
 A path typed here may be wrapped in one pair of quotes, so `/leviathan persona "a b.md"` and
@@ -589,20 +597,20 @@ resolved: a relative one from the launch directory, an absolute one as written, 
 A quote that does not close, or that closes before the value ends, is a refused command and the slot
 keeps what it had. A path written in `leviathan.json` is literal, so a quote there is part of the name.
 
-`remember` writes all twelve slots, including `false` values, as one rule at the front of `rules`
+`remember` writes all fourteen slots, including `false` values, as one rule at the front of `rules`
 ahead of any wildcards that would shadow it. Session `on` values for `persona`, `gate`, `turns`,
 `scrub`, `prune` and `sections` are written as `true`, and relative file paths stay relative so the rule remains portable
 across machines. Running `remember` clears memorized session slot overrides and leaves the file byte
 identical on a repeat call.
 
 The status footer shows active switches in a fixed order: 🎭 `persona`, 🛡️ `gate`, 💬 `turns`,
-⚒️ `forge`, 📝 `transcribe`, 🕑 `beat`, 🪒 `scrub`, 📐 `cotprompt`, 🧱 `hoist`, ✂️ `prune`, 🧩 `sections`. `Leviathan 🎭🛡️💬⚒️📝🕑🪒📐🧱✂️🧩`
-indicates all eleven are active, `Leviathan ⚒️` indicates `forge` alone, and `Leviathan` indicates all
+⚒️ `forge`, 📝 `transcribe`, 🕑 `beat`, 🪒 `scrub`, 📐 `cotprompt`, 🧱 `hoist`, ✂️ `prune`, 🧩 `sections`, 📦 `emit`, 📋 `emitprompt`. `Leviathan 🎭🛡️💬⚒️📝🕑🪒📐🧱✂️🧩📦📋`
+indicates all thirteen are active, `Leviathan ⚒️` indicates `forge` alone, and `Leviathan` indicates all
 switches are off. A
 trailing `!` marks a slot that is on but did not do its work: a `persona` or `turns` file that was
 missing, invalid or never reached the request (a called tool blocked by the session allowlist, a
-transcript with no valid target, another extension forcing the system prompt), a `cotprompt` that
-reached no system prompt, or a `scrub` rule file
+transcript with no valid target, another extension forcing the system prompt), a `cotprompt` or
+`emitprompt` that reached no system prompt, an `emit` tag colliding with `cot`, or a `scrub` rule file
 that failed to parse.
 
 ## Subagents
@@ -732,6 +740,27 @@ instead of receiving a ruling. Every ruling opens with a `GATE RECORD` header an
 A file with one bad entry is rejected whole and the tool is not declared while it has no table: the
 gate validates its own key sets, the code shape, the verdicts, the template slots and the record shape.
 
+### emit
+
+`emit` and `emitprompt` are orthogonal request-time slots for wrapping visible assistant reply text
+(never `thinking` blocks, reasoning fences, `cot_` pairs, or tool calls) in a `text:<tag>` fence such
+as `<output>...</output>`:
+
+- `emit` accepts `false` (default), `true` (normalized to `text:output`), or `text:<tag>` (`text:<output>`
+  and `text:output` name the same tag; `toolcall:` is rejected). When enabled, `emit` wraps each
+  non-empty visible assistant text block after any leading reasoning fence (so `cot` + `emit` compose as
+  `<think>\n...\n</think>\n\n<output>\n...\n</output>`) and wraps fabricated `turns` assistant replies
+  the same way. Text already wrapped in the active tag (compact or newline-padded) passes through
+  unchanged for prompt-cache stability and multi-pass idempotence; switching tags mid-session re-wraps
+  blocks carrying another configured or previously seen `emit` tag. Any rewritten text block clears its
+  `textSignature`.
+- `emitprompt` is an independent boolean switch (`false` by default) that places an output-format
+  instruction after `cotprompt` (following the persona or preamble) using the resolved `emit` tag
+  (defaulting to `output` when `emit` is `false`).
+- If the resolved `emit` tag collides case-insensitively with the active `cot` name, both `emit` and
+  `emitprompt` are disabled for that request, reported once as a warning, and flagged with `!` in the
+  footer.
+
 ## Files
 
 - `index.ts`: Pi extension entry point wiring lifecycle hooks and `/leviathan` commands.
@@ -740,6 +769,7 @@ gate validates its own key sets, the code shape, the verdicts, the template slot
 - `src/hoist.js`: the `hoist` layout — section extraction and the leading `<system_context>` block.
 - `src/beat.js`: `[turn <position>]` marker stamping and clearing.
 - `src/cot.js`: `cot` formatting, `isSameModel`, `cotPair` construction, and fence parsing primitives.
+- `src/emit.js`: visible assistant text wrapping (`emit`) and balanced tag re-wrapping primitives.
 - `src/scrub-codec.js`: scrub markers, frame syntax, grapheme segmenter, and simple marker/replace actions.
 - `src/scrub-generated.js`: deterministic `delimiter`/`prandom` payload compiler and multi-reading grapheme eligibility walk.
 - `src/channel.js`: `PI_LEVIATHAN` cross-process payload encoding and PID checks.
@@ -749,12 +779,12 @@ gate validates its own key sets, the code shape, the verdicts, the template slot
 - `src/gate.js`: `gate.yml` parser, the declaration it builds, and the `ask_authorize_gate` rulings.
 - `src/prune.js`: `prune.yml` parser, validation, and last-match-wins tool pruning matcher.
 - `src/scrub.js`: rule-file parser, scanner, outbound rewrite, and frame inverse (`stripScrub`).
-- `src/scrub-align.js`: forward identity witnesses for `persona` and `cotprompt` under `scrub`.
+- `src/scrub-align.js`: forward identity witnesses for `persona`, `cotprompt`, and `emitprompt` under `scrub`.
 - `src/sections.js`: `sections.yml` parser, validation, and tag-aware `SystemMessage.sections` projection.
 - `src/state.ts`: extension state, process-answer mirror, override scoping, and status/delivery tracking.
 - `src/commands.ts`: `/leviathan` slash command and argument completions.
 - `src/decision.ts`: cross-slot decision builder and forced-prompt synchronization.
-- `src/system-prompt.ts`: leading system message projection, stock preamble stripping, and `cotprompt` placement.
+- `src/system-prompt.ts`: leading system message projection, stock preamble stripping, and `cotprompt`/`emitprompt` placement.
 - `src/tools.ts`: gate and cot tool registration, active tool synchronization, and turn preflight checks.
 - `src/actions.ts`: `reapply`, `configure`, `remember`, `reset`, and status panel formatting.
 - `src/pipeline.ts`: `context_with_system` request pipeline and held-turn orchestration.

@@ -14,6 +14,8 @@ const GLYPHS = Object.freeze({
 	hoist: "\u{1F9F1}",
 	prune: "\u2702\uFE0F",
 	sections: "\u{1F9E9}",
+	emit: "\u{1F4E6}",
+	emitprompt: "\u{1F4CB}",
 });
 
 const PROCESS_ANSWER = Symbol.for("pi-leviathan.process-answer");
@@ -26,6 +28,7 @@ export type TurnSpec =
 export type TranscribeMode = false | true | "strict";
 export type HoistMode = false | true | "before" | "after";
 export type CotForm = { form: "text" | "toolcall"; name: string };
+export type EmitForm = { form: "text"; name: string };
 
 export type Decision = {
 	key: string;
@@ -44,8 +47,17 @@ export type Decision = {
 	prune: any | null;
 	sectionsSpec: string | false;
 	sections: any | null;
+	emit: string | false;
+	emitForm: EmitForm | null;
+	emitTag: string;
+	emitNames: string[];
+	allEmitNames: string[];
+	emitprompt: boolean;
+	emitPromptActive: boolean;
+	emitError: string | null;
 	cot: string;
 	cotNames: string[];
+	allCotNames: string[];
 	cotForm: CotForm;
 	text: string | null;
 	turns: TurnSpec[] | null;
@@ -76,6 +88,8 @@ export type Settings = {
 	scrub?: string | false;
 	prune?: string | false;
 	sections?: string | false;
+	emit?: string | false;
+	emitprompt?: boolean;
 	cot?: string;
 	inherit?: string;
 };
@@ -92,6 +106,7 @@ export type State = {
 		scrub: string | false;
 		sections: string | false;
 		cotprompt: boolean;
+		emitprompt: boolean;
 		delivered: boolean;
 		prompted: boolean;
 		injected: boolean;
@@ -108,6 +123,7 @@ export type State = {
 	pruneFailed: boolean;
 	cotTools: Set<string>;
 	seenCotNames: Set<string>;
+	seenEmitNames: Set<string>;
 	options: any;
 	forced: { owner: any; source: string; applied: string } | null;
 };
@@ -126,6 +142,7 @@ export function createState(api: ExtensionAPI): State {
 		pruneFailed: false,
 		cotTools: new Set(),
 		seenCotNames: new Set(),
+		seenEmitNames: new Set(),
 		options: null,
 		forced: null,
 	};
@@ -188,6 +205,7 @@ export function footerState(current: Decision, delivery: State["delivery"], prun
 		Boolean(current.gateError) ||
 		Boolean(current.pruneError) ||
 		Boolean(current.sectionsError) ||
+		Boolean(current.emitError) ||
 		Boolean(current.prune && pruneFailed) ||
 		(current.persona !== false && !current.text) ||
 		Boolean(
@@ -197,8 +215,9 @@ export function footerState(current: Decision, delivery: State["delivery"], prun
 				delivery.turns === current.turnsSpec &&
 				delivery.sections === current.sectionsSpec &&
 				delivery.cotprompt === current.cotprompt &&
+				delivery.emitprompt === current.emitPromptActive &&
 				((current.persona !== false && !delivery.delivered) ||
-					(current.cotprompt && !delivery.prompted) ||
+					((current.cotprompt || current.emitPromptActive) && !delivery.prompted) ||
 					(current.turnsSpec !== false && !delivery.injected) ||
 					(current.sectionsSpec !== false && !delivery.sectionsDelivered)),
 		);
@@ -232,6 +251,7 @@ export function noteDelivery(
 		scrub: current.scrubSpec,
 		sections: current.sectionsSpec,
 		cotprompt: current.cotprompt,
+		emitprompt: current.emitPromptActive,
 		delivered,
 		prompted,
 		injected,
@@ -246,6 +266,7 @@ export function noteDelivery(
 		before.scrub === s.delivery.scrub &&
 		before.sections === s.delivery.sections &&
 		before.cotprompt === s.delivery.cotprompt &&
+		before.emitprompt === s.delivery.emitprompt &&
 		before.delivered === s.delivery.delivered &&
 		before.prompted === s.delivery.prompted &&
 		before.injected === s.delivery.injected &&

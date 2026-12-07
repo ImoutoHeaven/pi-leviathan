@@ -327,9 +327,9 @@ function hasConsumedSectionRef(rule, rawSections, spec, hoisted, scrubSpec, hasE
 	return false;
 }
 
-function matchesPriorExpansion(rule, value, scrubSpec, cotBlock = "") {
+function matchesPriorExpansion(rule, value, scrubSpec, guidanceBlock = "") {
 	if (!rule.skeleton) return false;
-	const detached = rule.name === KEPT_SECTION ? detachTrailingCot(value, cotBlock, scrubSpec).body : value;
+	const detached = rule.name === KEPT_SECTION ? detachTrailingGuidance(value, guidanceBlock, scrubSpec).body : value;
 	const shell = tagShell(rule.name, detached, scrubSpec);
 	if (matchesSkeleton(rule.skeleton, shell.body)) return true;
 	if (scrubSpec) {
@@ -345,12 +345,12 @@ function matchesDelivered(desired, actual, scrubSpec) {
 	return actual === desired || (Boolean(scrubSpec) && scrubText(desired, scrubSpec) === actual);
 }
 
-function detachTrailingCot(value, cotBlock, scrubSpec) {
-	if (!cotBlock) return { body: value, suffix: "" };
-	const rawSuffix = `\n\n${cotBlock}`;
+function detachTrailingGuidance(value, guidanceBlock, scrubSpec) {
+	if (!guidanceBlock) return { body: value, suffix: "" };
+	const rawSuffix = `\n\n${guidanceBlock}`;
 	if (value.endsWith(rawSuffix)) return { body: value.slice(0, -rawSuffix.length), suffix: rawSuffix };
 	if (scrubSpec) {
-		const scrubbed = scrubText(cotBlock, scrubSpec);
+		const scrubbed = scrubText(guidanceBlock, scrubSpec);
 		const scrubbedSuffix = `\n\n${scrubbed}`;
 		if (value.endsWith(scrubbedSuffix)) return { body: value.slice(0, -scrubbedSuffix.length), suffix: scrubbedSuffix };
 		const decoded = stripScrub(value, scrubSpec);
@@ -371,9 +371,9 @@ function forwardAlignedThroughScrub(rule, resolvedText, raw, scrubSpec) {
 	return false;
 }
 
-function applyRuleToValue(rule, resolvedText, value, scrubSpec, cotBlock = "") {
+function applyRuleToValue(rule, resolvedText, value, scrubSpec, guidanceBlock = "") {
 	if (!resolvedText) return value;
-	const detached = rule.name === KEPT_SECTION ? detachTrailingCot(value, cotBlock, scrubSpec) : { body: value, suffix: "" };
+	const detached = rule.name === KEPT_SECTION ? detachTrailingGuidance(value, guidanceBlock, scrubSpec) : { body: value, suffix: "" };
 	const target = detached.body;
 
 	if (rule.op === "set") {
@@ -433,7 +433,7 @@ function isEmptySystemShell(message) {
 	return content === undefined || content === null;
 }
 
-function patchLeadingSystem(message, spec, scrubSpec, hoisted, cotBlock, scalars) {
+function patchLeadingSystem(message, spec, scrubSpec, hoisted, guidanceBlock, scalars) {
 	const existing = message.sections && typeof message.sections === "object" && !Array.isArray(message.sections) ? message.sections : null;
 	const nextSections = {};
 	let changed = false;
@@ -457,13 +457,13 @@ function patchLeadingSystem(message, spec, scrubSpec, hoisted, cotBlock, scalars
 			// already matches this rule's template skeleton, keep it intact for idempotence.
 			if (
 				hasConsumedSectionRef(rule, existing, spec, hoisted, scrubSpec, scalars.hasExplicitCwd) &&
-				matchesPriorExpansion(rule, value, scrubSpec, cotBlock)
+				matchesPriorExpansion(rule, value, scrubSpec, guidanceBlock)
 			) {
 				nextSections[name] = value;
 				continue;
 			}
 			const resolved = resolveRuleText(rule, scalars.values, existing, scrubSpec);
-			const updated = applyRuleToValue(rule, resolved, value, scrubSpec, cotBlock);
+			const updated = applyRuleToValue(rule, resolved, value, scrubSpec, guidanceBlock);
 			if (updated !== value) changed = true;
 			nextSections[name] = updated;
 		}
@@ -548,7 +548,7 @@ export function applySections(
 	messages,
 	spec,
 	scrubSpec = null,
-	{ checkHoisted = false, extraHoistPrefix = null, cotBlock = "", vars = null } = {},
+	{ checkHoisted = false, extraHoistPrefix = null, guidanceBlock = "", vars = null } = {},
 ) {
 	if (!spec || !Array.isArray(messages) || messages.length === 0) return { messages: undefined, delivered: false };
 	const head = messages.findIndex((message) => message?.role === "system");
@@ -566,7 +566,7 @@ export function applySections(
 	for (let i = 0; i < messages.length; i++) {
 		const message = messages[i];
 		if (i === head) {
-			const patched = patchLeadingSystem(message, spec, scrubSpec, hoisted, cotBlock, scalars);
+			const patched = patchLeadingSystem(message, spec, scrubSpec, hoisted, guidanceBlock, scalars);
 			if (patched !== message) changed = true;
 			out.push(patched);
 			continue;

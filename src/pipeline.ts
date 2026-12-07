@@ -1,6 +1,7 @@
 import { basename } from "node:path";
 import { beatClear, beatHistory } from "./beat.js";
 import { buildDecision, syncForced } from "./decision.ts";
+import { emitHistory } from "./emit.js";
 import { forgeHistory } from "./forge.js";
 import { canHoist, hoistSections, splitHoistPrefix } from "./hoist.js";
 import { scrubMessages, scrubText } from "./scrub.js";
@@ -12,10 +13,11 @@ import {
 	report,
 	type CotForm,
 	type Decision,
+	type EmitForm,
 	type State,
 	type TurnSpec,
 } from "./state.ts";
-import { applySystemPrompt, cotPromptText, headText, leadingSystem } from "./system-prompt.ts";
+import { applySystemPrompt, guidanceLabel, guidanceParts, headText, leadingSystem } from "./system-prompt.ts";
 import { calledTools, missingTurnTool, readActiveTools, unusableTool } from "./tools.ts";
 import { transcribeHistory } from "./transcribe.js";
 import { toMessages } from "./turns.js";
@@ -81,18 +83,29 @@ function candidateTurnBlocks(
 		if (!cots.some((c) => c.form === cot.form && c.name === cot.name)) cots.push(cot);
 	};
 	addCot(current.cotForm);
-	for (const name of current.cotNames) {
+	for (const name of current.allCotNames) {
 		addCot({ form: "text", name });
 		addCot({ form: "toolcall", name });
 	}
 
-	const live = toMessages(specs, { ...liveStamp, cot: effectiveCot });
+	const emits: Array<EmitForm | null> = [current.emitForm];
+	const addEmit = (emit: EmitForm | null) => {
+		if (!emits.some((e) => (e === null && emit === null) || (e !== null && emit !== null && e.name === emit.name))) {
+			emits.push(emit);
+		}
+	};
+	addEmit(null);
+	for (const name of current.allEmitNames) addEmit({ form: "text", name });
+
+	const live = toMessages(specs, { ...liveStamp, cot: effectiveCot, emit: current.emitForm });
 	const forms: any[][] = [live];
 	for (const stamp of stamps) {
 		for (const cot of cots) {
-			if (stamp === liveStamp && cot === effectiveCot) continue;
-			const rendered = toMessages(specs, { ...stamp, cot });
-			if (!forms.some((existing) => sameBlock(existing, rendered))) forms.push(rendered);
+			for (const emit of emits) {
+				if (stamp === liveStamp && cot === effectiveCot && emit === current.emitForm) continue;
+				const rendered = toMessages(specs, { ...stamp, cot, emit });
+				if (!forms.some((existing) => sameBlock(existing, rendered))) forms.push(rendered);
+			}
 		}
 	}
 	return { live, forms };
@@ -187,6 +200,7 @@ function injectTurns(
 		api: ctx?.model?.api,
 		model: "",
 		cot: effectiveCot,
+		emit: current.emitForm,
 	});
 	const out = base === messages ? messages.slice() : base;
 	const at = out.findIndex((message) => message?.role !== "system");
@@ -218,6 +232,7 @@ function finishScrub(
 	if (
 		current.persona !== false ||
 		current.cotprompt ||
+		current.emitPromptActive ||
 		current.turnsSpec !== false ||
 		current.scrubSpec !== false ||
 		current.sectionsSpec !== false
@@ -242,8 +257,8 @@ export function handleContextWithSystem(s: State, event: any, ctx: any) {
 	if (forced) {
 		if (current.text) {
 			report(s, ctx, `${basename(current.persona as string)} is not delivered (another extension replaced the system prompt)`, "warning");
-		} else if (current.cotprompt) {
-			report(s, ctx, "cotprompt is not delivered (another extension replaced the system prompt)", "warning");
+		} else if (current.cotprompt || current.emitPromptActive) {
+			report(s, ctx, `${guidanceLabel(current)} is not delivered (another extension replaced the system prompt)`, "warning");
 		}
 		if (current.sections) {
 			report(s, ctx, `${basename(current.sectionsPath ?? "")} is not delivered (another extension replaced the system prompt)`, "warning");
@@ -299,7 +314,7 @@ export function handleContextWithSystem(s: State, event: any, ctx: any) {
 				: null;
 
 	const spoken = current.beat ? beatClear(work) : work;
-	const rewritten = transcribeMode
+	const reasoned = transcribeMode
 		? transcribeHistory(spoken, effectiveCot, current.cotNames, {
 				mode: transcribeMode,
 				live: liveModel,
@@ -308,8 +323,12 @@ export function handleContextWithSystem(s: State, event: any, ctx: any) {
 		: current.forge && liveModel
 			? forgeHistory(spoken, liveModel, effectiveCot, current.cotNames)
 			: spoken;
+	const rewritten = current.emitForm
+		? emitHistory(reasoned, current.emitForm, current.emitNames, current.cotNames)
+		: reasoned;
 
-	const block = current.cotprompt ? cotPromptText(effectiveCot) : "";
+	const parts = guidanceParts(current.cotprompt, effectiveCot, current.emitPromptActive, current.emitTag);
+	const block = parts.join("\n\n");
 	const promptCanLead = !forced && (Boolean(current.text) || block !== "");
 	const turnsCanLead = !forced && Boolean(current.turns) && missingTurnTool(s, current, activeTools) === null;
 	const hoistCanLead = !forced && current.hoist !== false;
@@ -339,7 +358,7 @@ export function handleContextWithSystem(s: State, event: any, ctx: any) {
 		const patched = applySections(next ?? marked, current.sections, current.scrub, {
 			checkHoisted: current.hoist !== false,
 			extraHoistPrefix: heldHoistPrefix,
-			cotBlock: current.text ? "" : block,
+			guidanceBlock: current.text ? "" : block,
 			vars: {
 				cwd: s.options?.cwd,
 				contextFiles: s.options?.contextFiles,
@@ -354,7 +373,7 @@ export function handleContextWithSystem(s: State, event: any, ctx: any) {
 		}
 	}
 
-	const sys = applySystemPrompt(s, ctx, current, block, marked, work, next, forced);
+	const sys = applySystemPrompt(s, ctx, current, parts, marked, work, next, forced);
 	next = sys.next;
 	const { delivered, prompted } = sys;
 

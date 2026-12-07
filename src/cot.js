@@ -298,6 +298,30 @@ function matchLeadingOpenTag(text, names) {
 	return known ? { tag: lowered, afterOpen: match[0].length } : null;
 }
 
+export function locateLeadingCot(content, names, stopReason) {
+	if (!Array.isArray(content)) return null;
+	const textIndices = [];
+	for (let i = 0; i < content.length; i++) {
+		if (content[i]?.type === "text") textIndices.push(i);
+	}
+	const b0 = textIndices.findIndex((idx) => String(content[idx].text ?? "").trim() !== "");
+	if (b0 < 0) return null;
+	const lead = matchLeadingOpenTag(String(content[textIndices[b0]].text ?? ""), names);
+	if (!lead) return null;
+	const tagPattern = new RegExp(`<(\\/)?${escapeTag(lead.tag)}>`, "gi");
+	let depth = 1;
+	for (let k = b0; k < textIndices.length && depth > 0; k++) {
+		const idx = textIndices[k];
+		const text = String(content[idx].text ?? "");
+		tagPattern.lastIndex = k === b0 ? lead.afterOpen : 0;
+		for (let hit = tagPattern.exec(text); hit; hit = tagPattern.exec(text)) {
+			depth += hit[1] ? -1 : 1;
+			if (depth === 0) return { blockIndex: idx, end: hit.index + hit[0].length, closed: true };
+		}
+	}
+	return stopReason === "length" ? { blockIndex: textIndices[b0], end: -1, closed: false } : null;
+}
+
 function trimAfterFence(text) {
 	return text.startsWith("\n\n") ? text.slice(2) : text;
 }

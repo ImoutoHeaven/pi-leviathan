@@ -2,10 +2,14 @@ import { basename, join } from "node:path";
 import { modelKey } from "./channel.js";
 import {
 	configCots,
+	configEmits,
 	configPath,
 	cotNames,
 	cotSpec,
+	DEFAULT_EMIT_TAG,
 	DEFAULT_GATE,
+	emitNames,
+	emitSpec,
 	gatePath,
 	loadConfig,
 	PACKAGE_DIR,
@@ -108,6 +112,29 @@ export function buildDecision(s: State, ctx: any): Decision {
 	const cotForm = cotSpec(record.cot) ?? { form: "text", name: "think" };
 	s.seenCotNames.add(cotForm.name);
 
+	let emitForm = record.emit !== false ? emitSpec(record.emit) : null;
+	const emitTag = emitForm ? emitForm.name : DEFAULT_EMIT_TAG;
+	const emitprompt = record.emitprompt === true;
+	let emitPromptActive = emitprompt;
+	let emitError: string | null = null;
+	if ((emitForm !== null || emitprompt) && cotForm.name.toLowerCase() === emitTag.toLowerCase()) {
+		emitError = `emit tag ${JSON.stringify(emitTag)} collides with cot ${JSON.stringify(cotForm.name)}`;
+		emitForm = null;
+		emitPromptActive = false;
+		report(s, ctx, emitError, "warning");
+	} else if (emitForm) {
+		s.seenEmitNames.add(emitForm.name);
+	}
+
+	const allCotNames = [...new Set([...cotNames(configCots(config), record.cot), ...s.seenCotNames, ...s.cotTools])];
+	const activeEmitLower = emitForm ? emitForm.name.toLowerCase() : emitPromptActive ? emitTag.toLowerCase() : null;
+	const resolvedCotNames = activeEmitLower
+		? allCotNames.filter((name) => name.toLowerCase() !== activeEmitLower)
+		: allCotNames;
+	const cotLowerSet = new Set(resolvedCotNames.map((name) => name.toLowerCase()));
+	const allEmitNames = [...new Set([...emitNames(configEmits(config), record.emit), ...s.seenEmitNames])];
+	const resolvedEmitNames = allEmitNames.filter((name) => !cotLowerSet.has(name.toLowerCase()));
+
 	s.decision = {
 		key,
 		persona: personaSpec ?? false,
@@ -125,8 +152,17 @@ export function buildDecision(s: State, ctx: any): Decision {
 		prune,
 		sectionsSpec: sectionsSpec ?? false,
 		sections,
+		emit: record.emit,
+		emitForm,
+		emitTag,
+		emitNames: resolvedEmitNames,
+		allEmitNames,
+		emitprompt,
+		emitPromptActive,
+		emitError,
 		cot: record.cot,
-		cotNames: [...new Set([...cotNames(configCots(config), record.cot), ...s.seenCotNames, ...s.cotTools])],
+		cotNames: resolvedCotNames,
+		allCotNames,
 		cotForm,
 		text,
 		turns,

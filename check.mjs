@@ -8,7 +8,8 @@ import { homedir, tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import def from "./index.ts";
 import { authorizeGate, GATE_TOOL, loadGate, normalizeFields, parseGate } from "./src/gate.js";
-import { configCots, configPath, cotNames, cotSpec, DEFAULT_COT, DEFAULT_GATE, DEFAULT_PROMPT, DEFAULT_PRUNE, DEFAULT_SCRUB, DEFAULT_SECTIONS, DEFAULT_TURNS, emptyConfig, emptyRecord, gatePath, globMatch, loadConfig, parseConfig, promptPath, prunePath, RESERVED_COT_NAMES, resolve as resolveMode, RULES_DIR, scrubPath, sectionsPath, sessionSettings, settingFromCommand, SETTINGS_KEYS, SLOTS, SWITCHES, turnsPath } from "./src/config.js";
+import { configCots, configEmits, configPath, cotNames, cotSpec, DEFAULT_COT, DEFAULT_EMIT, DEFAULT_GATE, DEFAULT_PROMPT, DEFAULT_PRUNE, DEFAULT_SCRUB, DEFAULT_SECTIONS, DEFAULT_TURNS, emitNames, emitSpec, emptyConfig, emptyRecord, gatePath, globMatch, loadConfig, parseConfig, promptPath, prunePath, RESERVED_COT_NAMES, resolve as resolveMode, RULES_DIR, scrubPath, sectionsPath, sessionSettings, settingFromCommand, SETTINGS_KEYS, SLOTS, SWITCHES, turnsPath } from "./src/config.js";
+import { emitHistory, emitOne, emitText } from "./src/emit.js";
 import { loadPrune, parsePrune, shouldPrune } from "./src/prune.js";
 import { applySections, loadSections, parseSections, SECTION_OPS } from "./src/sections.js";
 import { applies, decode, encode, ENV_NAME, isModelKey, modelKey, modelLabel, publish } from "./src/channel.js";
@@ -245,14 +246,14 @@ assert.equal(globMatch("glm-5.3", "glm-5x3"), false);
 	assert.equal(bare.config.inherit, "keyed");
 	assert.equal(bare.config.dir, "/cfg");
 	assert.deepEqual(emptyConfig("/cfg").default, {}, "and neither does the empty config");
-	assert.deepEqual(emptyRecord(), { persona: false, gate: false, turns: false, forge: false, cot: "text:think", transcribe: false, beat: false, scrub: false, cotprompt: false, hoist: false, prune: false, sections: false });
+	assert.deepEqual(emptyRecord(), { persona: false, gate: false, turns: false, forge: false, cot: "text:think", transcribe: false, beat: false, scrub: false, cotprompt: false, hoist: false, prune: false, sections: false, emit: false, emitprompt: false });
 	const resolved = resolveMode(bare.config, { provider: "any", id: "model" });
 	assert.deepEqual(
-		{ persona: resolved.persona, gate: resolved.gate, turns: resolved.turns, forge: resolved.forge, cot: resolved.cot, transcribe: resolved.transcribe, beat: resolved.beat, scrub: resolved.scrub, cotprompt: resolved.cotprompt, hoist: resolved.hoist, prune: resolved.prune, sections: resolved.sections },
+		{ persona: resolved.persona, gate: resolved.gate, turns: resolved.turns, forge: resolved.forge, cot: resolved.cot, transcribe: resolved.transcribe, beat: resolved.beat, scrub: resolved.scrub, cotprompt: resolved.cotprompt, hoist: resolved.hoist, prune: resolved.prune, sections: resolved.sections, emit: resolved.emit, emitprompt: resolved.emitprompt },
 		emptyRecord(),
 		"every slot falls through to the built-in record",
 	);
-	assert.deepEqual(resolved.sources, { persona: "builtin", gate: "builtin", turns: "builtin", forge: "builtin", cot: "builtin", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin", hoist: "builtin", prune: "builtin", sections: "builtin" });
+	assert.deepEqual(resolved.sources, { persona: "builtin", gate: "builtin", turns: "builtin", forge: "builtin", cot: "builtin", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin", hoist: "builtin", prune: "builtin", sections: "builtin", emit: "builtin", emitprompt: "builtin" });
 	assert.equal(resolved.ruleIndex, -1);
 }
 
@@ -274,11 +275,11 @@ assert.equal(globMatch("glm-5.3", "glm-5x3"), false);
 	assert.equal(config.error, undefined);
 	const one = resolveMode(config, { provider: "a", id: "one" });
 	assert.deepEqual(
-		{ persona: one.persona, gate: one.gate, turns: one.turns, forge: one.forge, cot: one.cot, transcribe: one.transcribe, beat: one.beat, scrub: one.scrub, cotprompt: one.cotprompt, hoist: one.hoist, prune: one.prune, sections: one.sections },
-		{ persona: DEFAULT_PROMPT, gate: DEFAULT_GATE, turns: false, forge: false, cot: "text:think", transcribe: false, beat: false, scrub: false, cotprompt: false, hoist: false, prune: false, sections: false },
+		{ persona: one.persona, gate: one.gate, turns: one.turns, forge: one.forge, cot: one.cot, transcribe: one.transcribe, beat: one.beat, scrub: one.scrub, cotprompt: one.cotprompt, hoist: one.hoist, prune: one.prune, sections: one.sections, emit: one.emit, emitprompt: one.emitprompt },
+		{ persona: DEFAULT_PROMPT, gate: DEFAULT_GATE, turns: false, forge: false, cot: "text:think", transcribe: false, beat: false, scrub: false, cotprompt: false, hoist: false, prune: false, sections: false, emit: false, emitprompt: false },
 		"a rule that names gate leaves the other six to the layers below it",
 	);
-	assert.deepEqual(one.sources, { persona: "default", gate: "rule", turns: "builtin", forge: "builtin", cot: "default", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin", hoist: "builtin", prune: "builtin", sections: "builtin" });
+	assert.deepEqual(one.sources, { persona: "default", gate: "rule", turns: "builtin", forge: "builtin", cot: "default", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin", hoist: "builtin", prune: "builtin", sections: "builtin", emit: "builtin", emitprompt: "builtin" });
 
 	const two = resolveMode(config, { provider: "a", id: "two" });
 	assert.deepEqual(
@@ -286,7 +287,7 @@ assert.equal(globMatch("glm-5.3", "glm-5x3"), false);
 		{ persona: DEFAULT_PROMPT, gate: false, turns: DEFAULT_TURNS, forge: true },
 		"a rule that names turns and forge leaves persona and gate alone",
 	);
-	assert.deepEqual(two.sources, { persona: "default", gate: "builtin", turns: "rule", forge: "rule", cot: "default", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin", hoist: "builtin", prune: "builtin", sections: "builtin" });
+	assert.deepEqual(two.sources, { persona: "default", gate: "builtin", turns: "rule", forge: "rule", cot: "default", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin", hoist: "builtin", prune: "builtin", sections: "builtin", emit: "builtin", emitprompt: "builtin" });
 
 	const three = resolveMode(config, { provider: "a", id: "three" });
 	assert.equal(three.persona, false, "a rule turns a slot off that the file turned on");
@@ -309,7 +310,7 @@ assert.equal(globMatch("glm-5.3", "glm-5x3"), false);
 		"/cfg",
 	).config;
 	const x = resolveMode(moved, { provider: "a", id: "x" });
-	assert.deepEqual({ ...x.sources }, { persona: "default", gate: "rule", turns: "default", forge: "default", cot: "builtin", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin", hoist: "builtin", prune: "builtin", sections: "builtin" });
+	assert.deepEqual({ ...x.sources }, { persona: "default", gate: "rule", turns: "default", forge: "default", cot: "builtin", transcribe: "builtin", beat: "builtin", scrub: "builtin", cotprompt: "builtin", hoist: "builtin", prune: "builtin", sections: "builtin", emit: "builtin", emitprompt: "builtin" });
 	assert.equal(x.gate, false);
 }
 console.log("ok record resolution");
@@ -3451,7 +3452,7 @@ console.log("ok remember refuses a file it cannot read whole");
 	const write = (data) => writeFileSync(configFile, JSON.stringify(data, null, "\t"));
 	const read = () => JSON.parse(readFileSync(configFile, "utf8"));
 	const resolved = () => resolveMode(parseConfig(readFileSync(configFile, "utf8"), tempDir).config, LEVIATHAN);
-	const slots = (rule) => ({ persona: rule.persona, gate: rule.gate, turns: rule.turns, forge: rule.forge, cot: rule.cot, transcribe: rule.transcribe, beat: rule.beat, scrub: rule.scrub, cotprompt: rule.cotprompt, hoist: rule.hoist, prune: rule.prune, sections: rule.sections });
+	const slots = (rule) => ({ persona: rule.persona, gate: rule.gate, turns: rule.turns, forge: rule.forge, cot: rule.cot, transcribe: rule.transcribe, beat: rule.beat, scrub: rule.scrub, cotprompt: rule.cotprompt, hoist: rule.hoist, prune: rule.prune, sections: rule.sections, emit: rule.emit, emitprompt: rule.emitprompt });
 
 	// A wildcard in force: the exact rule takes its values and moves in front of it.
 	const custom = join(tempDir, "custom.md");
@@ -3467,7 +3468,7 @@ console.log("ok remember refuses a file it cannot read whole");
 	assert.equal(data.rules.length, 2, "the exact rule mounts in front of the wildcard, which is kept");
 	assert.equal(data.rules[0].provider, "CLIProxy-Chat", "the rule is written for the live model, literally");
 	assert.equal(data.rules[0].model, "deepseek-flash", "and never with a pattern");
-	assert.deepEqual(slots(data.rules[0]), { persona: custom, gate: true, turns: false, forge: true, cot: "text:reasoning", transcribe: false, beat: false, scrub: false, cotprompt: false, hoist: false, prune: false, sections: false });
+	assert.deepEqual(slots(data.rules[0]), { persona: custom, gate: true, turns: false, forge: true, cot: "text:reasoning", transcribe: false, beat: false, scrub: false, cotprompt: false, hoist: false, prune: false, sections: false, emit: false, emitprompt: false });
 	assert.equal(data.default.persona, false, "the file's default is left alone");
 	assert.equal(resolved().ruleIndex, 0, "and the model now resolves through the new rule");
 
@@ -3499,7 +3500,7 @@ console.log("ok remember refuses a file it cannot read whole");
 	await command.handler("transcribe strict", ctx);
 	await command.handler("remember", ctx);
 	data = read();
-	assert.deepEqual(slots(data.rules[0]), { persona: true, gate: true, turns: true, forge: true, cot: "text:reasoning", transcribe: "strict", beat: false, scrub: false, cotprompt: false, hoist: false, prune: false, sections: false }, "session on values normalize to portable true and strict persists");
+	assert.deepEqual(slots(data.rules[0]), { persona: true, gate: true, turns: true, forge: true, cot: "text:reasoning", transcribe: "strict", beat: false, scrub: false, cotprompt: false, hoist: false, prune: false, sections: false, emit: false, emitprompt: false }, "session on values normalize to portable true and strict persists");
 	assert.equal(ENV_NAME in process.env, false, "empty session override is cleared from env after remember (#15)");
 
 	// A slot that named the shipped file keeps saying `true` rather than the path it resolved to.
@@ -3516,7 +3517,7 @@ console.log("ok remember refuses a file it cannot read whole");
 	await command.handler("remember", ctx);
 	data = read();
 	assert.equal(data.rules.length, 2, "a rule is added in front of the one that did not match");
-	assert.deepEqual(slots(data.rules[0]), { persona: false, gate: false, turns: false, forge: false, cot: "text:think", transcribe: false, beat: false, scrub: false, cotprompt: false, hoist: false, prune: false, sections: false });
+	assert.deepEqual(slots(data.rules[0]), { persona: false, gate: false, turns: false, forge: false, cot: "text:think", transcribe: false, beat: false, scrub: false, cotprompt: false, hoist: false, prune: false, sections: false, emit: false, emitprompt: false });
 	assert.equal(data.rules[1].persona, true, "and the rule that did not match is untouched");
 
 	writeConfig([{ provider: "CLIProxy-Chat", model: "deepseek-*", persona: true, gate: true, forge: true }]);
@@ -3704,7 +3705,7 @@ console.log("ok remember refuses a broken file");
 	await command.handler("reset", { model: LEVIATHAN, ui: u });
 	assert.equal(
 		u.notes.at(-1)[1],
-		"leviathan reset (config: persona off, gate off, turns off, forge off, cot text:think, transcribe off, beat off, scrub off, cotprompt off, hoist off, prune off, sections off)",
+		"leviathan reset (config: persona off, gate off, turns off, forge off, cot text:think, transcribe off, beat off, scrub off, cotprompt off, hoist off, prune off, sections off, emit off, emitprompt off)",
 		"a model no rule names gets the built-in record",
 	);
 	writeConfig([{ provider: "CLIProxy-Chat", model: "deepseek-*", persona: true, gate: true, forge: true }]);
@@ -10039,6 +10040,300 @@ console.log("ok prune");
 			"dynamic sections + hoist + scrub settles on pass 2",
 		);
 	}
+
+	// Orthogonal emit + emitprompt slots.
+	{
+		// Config & command parsing.
+		assert.deepEqual(emitSpec(true), { form: "text", name: "output" });
+		assert.deepEqual(emitSpec("text:reply"), { form: "text", name: "reply" });
+		assert.deepEqual(emitSpec("text:<answer>"), { form: "text", name: "answer" });
+		assert.equal(emitSpec("toolcall:output"), null, "emit rejects toolcall form");
+		assert.equal(emitSpec("output"), null, "emit requires text: prefix");
+		assert.equal(emitSpec("text:1bad"), null, "emit rejects invalid tag name");
+		assert.equal(emitSpec(false), null);
+
+		assert.deepEqual(settingFromCommand("emit", "on"), { key: "emit", value: DEFAULT_EMIT });
+		assert.deepEqual(settingFromCommand("emit", "off"), { key: "emit", value: false });
+		assert.deepEqual(settingFromCommand("emit", "text:reply"), { key: "emit", value: "text:reply" });
+		assert.deepEqual(settingFromCommand("emit", "default"), { key: "emit", value: undefined });
+		assert.ok(settingFromCommand("emit", "toolcall:output").error, "command rejects toolcall emit");
+		assert.deepEqual(settingFromCommand("emitprompt", "on"), { key: "emitprompt", value: true });
+
+		const parsedCfg = parseConfig(JSON.stringify({ default: { emit: true, emitprompt: true }, rules: [{ model: "*x*", emit: "text:<reply>" }] }), tempDir);
+		assert.ok(parsedCfg.config, "emit/emitprompt config parses");
+		assert.equal(parsedCfg.config.default.emit, "text:output");
+		assert.equal(parsedCfg.config.rules[0].emit, "text:reply");
+		assert.deepEqual(emitNames(configEmits(parsedCfg.config), "text:final").sort(), ["final", "output", "reply"]);
+		const noDefaultEmitCfg = parseConfig(JSON.stringify({ rules: [{ model: "*x*", emit: "text:reply" }] }), tempDir).config;
+		assert.deepEqual(emitNames(configEmits(noDefaultEmitCfg), false), ["reply"], "configEmits does not unconditionally inject DEFAULT_EMIT");
+		assert.ok(parseConfig(JSON.stringify({ default: { emit: "toolcall:output" } }), tempDir).error, "config rejects toolcall emit");
+
+		// Pure unit tests for emitOne / emitHistory.
+		const EMIT_OUT = { form: "text", name: "output" };
+		const EMIT_REPLY = { form: "text", name: "reply" };
+		const baseAssistant = (content, extra = {}) => ({
+			role: "assistant",
+			provider: "p",
+			api: "a",
+			model: "m",
+			stopReason: "stop",
+			timestamp: 1,
+			content,
+			...extra,
+		});
+
+		const plain = baseAssistant([
+			{ type: "thinking", thinking: "secret" },
+			{ type: "text", text: "   " },
+			{ type: "text", text: "hello world", textSignature: "sig1" },
+			{ type: "toolCall", id: "c1", name: "read", arguments: { path: "a" } },
+		]);
+		const wrappedPlain = emitOne(plain, EMIT_OUT, ["output"], ["think"]);
+		assert.equal(wrappedPlain.content[0], plain.content[0], "thinking block untouched");
+		assert.equal(wrappedPlain.content[1], plain.content[1], "whitespace block untouched");
+		assert.equal(wrappedPlain.content[2].text, "<output>\nhello world\n</output>");
+		assert.equal(wrappedPlain.content[2].textSignature, undefined, "rewritten text block clears textSignature");
+		assert.equal(wrappedPlain.content[3], plain.content[3], "toolCall block untouched");
+		assert.equal(emitOne(wrappedPlain, EMIT_OUT, ["output"], ["think"]), wrappedPlain, "pass 2 is strict reference identity");
+
+		const compact = baseAssistant([{ type: "text", text: "<output>already compact</output>", textSignature: "sig2" }]);
+		assert.equal(emitOne(compact, EMIT_OUT, ["output"], ["think"]), compact, "compact same-tag output is untouched");
+
+		const switched = emitOne(wrappedPlain, EMIT_REPLY, ["output", "reply"], ["think"]);
+		assert.equal(switched.content[2].text, "<reply>\nhello world\n</reply>");
+		const switchedBack = emitOne(switched, EMIT_OUT, ["output", "reply"], ["think"]);
+		assert.equal(switchedBack.content[2].text, "<output>\nhello world\n</output>");
+
+		const mixed = baseAssistant([{ type: "text", text: "<output>a</output>\nextra" }]);
+		assert.equal(emitOne(mixed, EMIT_OUT, ["output"], ["think"]).content[0].text, "<output>\n<output>a</output>\nextra\n</output>");
+
+		const withCot = baseAssistant([{ type: "text", text: "<think>\n123\n</think>\n\nhere visible text" }]);
+		const wrappedCot = emitOne(withCot, EMIT_OUT, ["output"], ["think"]);
+		assert.equal(wrappedCot.content[0].text, "<think>\n123\n</think>\n\n<output>\nhere visible text\n</output>");
+		assert.equal(emitOne(wrappedCot, EMIT_OUT, ["output"], ["think"]), wrappedCot, "cot + emit settles on pass 2");
+
+		const crossBlockCot = baseAssistant([
+			{ type: "text", text: "<think>\nstep 1" },
+			{ type: "toolCall", id: "c2", name: "read", arguments: {} },
+			{ type: "text", text: "step 2\n</think>\n\nfinal answer" },
+		]);
+		const wrappedCross = emitOne(crossBlockCot, EMIT_OUT, ["output"], ["think"]);
+		assert.equal(wrappedCross.content[0].text, "<think>\nstep 1");
+		assert.equal(wrappedCross.content[2].text, "step 2\n</think>\n\n<output>\nfinal answer\n</output>");
+
+		const unclosedCot = baseAssistant([{ type: "text", text: "<think>\ntruncated" }], { stopReason: "length" });
+		assert.equal(emitOne(unclosedCot, EMIT_OUT, ["output"], ["think"]), unclosedCot, "unclosed cot on length stop is not wrapped");
+
+		const unclosedNormalStop = baseAssistant([{ type: "text", text: "<think>literal" }], { stopReason: "stop" });
+		assert.equal(emitOne(unclosedNormalStop, EMIT_OUT, ["output"], ["think"]).content[0].text, "<output>\n<think>literal\n</output>", "unclosed tag on normal stop is wrapped as visible text");
+
+		// Underscore-prefixed cot (from degraded toolcall:_think) stays outside <output>.
+		const underscoreCot = baseAssistant([{ type: "text", text: "<_think>\nsecret\n</_think>\n\nvisible" }]);
+		assert.equal(
+			emitOne(underscoreCot, EMIT_OUT, ["output"], ["_think"]).content[0].text,
+			"<_think>\nsecret\n</_think>\n\n<output>\nvisible\n</output>",
+			"underscore-prefixed cot fence is not wrapped",
+		);
+
+		// Unbalanced literal same-tag inside visible text stays strictly idempotent on pass 2 and re-wraps cleanly.
+		for (const literal of ["Use <output> for visible text.", "Close with </output> here."]) {
+			const m = baseAssistant([{ type: "text", text: literal }]);
+			const p1 = emitOne(m, EMIT_OUT, ["output", "reply"], ["think"]);
+			assert.equal(p1.content[0].text, `<output>\n${literal}\n</output>`);
+			assert.equal(emitOne(p1, EMIT_OUT, ["output", "reply"], ["think"]), p1, `unbalanced literal stays idempotent: ${literal}`);
+			const sw = emitOne(p1, EMIT_REPLY, ["output", "reply"], ["think"]);
+			assert.equal(sw.content[0].text, `<reply>\n${literal}\n</reply>`, `unbalanced literal re-wraps on tag switch: ${literal}`);
+		}
+		// Adjacent sibling <output> blocks are preserved on same tag and safely wrapped without tearing on tag switch.
+		const siblings = baseAssistant([{ type: "text", text: "<output>a</output>\n<output>b</output>" }]);
+		assert.equal(emitOne(siblings, EMIT_OUT, ["output", "reply"], ["think"]), siblings);
+		const siblingsSw = emitOne(siblings, EMIT_REPLY, ["output", "reply"], ["think"]);
+		assert.equal(siblingsSw.content[0].text, "<reply>\n<output>a</output>\n<output>b</output>\n</reply>");
+		assert.equal(emitOne(siblingsSw, EMIT_REPLY, ["output", "reply"], ["think"]), siblingsSw);
+
+		const errored = baseAssistant([{ type: "text", text: "err" }], { stopReason: "error" });
+		assert.equal(emitOne(errored, EMIT_OUT, ["output"], ["think"]), errored, "failedStop skipped");
+		const [pairMsg] = cotPair("thought", "think", "cot_abc", { provider: "p", api: "a", model: "" });
+		assert.equal(emitOne(pairMsg, EMIT_OUT, ["output"], ["think"]), pairMsg, "cotPair skipped");
+
+		// End-to-end guard integration.
+		const model = { provider: "CLIProxy-Chat", api: "openai-completions", id: "deepseek-emit" };
+		const emitTurnFile = join(tempDir, "emit-turns.yml");
+		writeFileSync(emitTurnFile, "- user: ping\n- assistant:\n    cot: reason\n    text: pong\n");
+		const emitSecFile = join(tempDir, "emit-sections.yml");
+		writeFileSync(emitSecFile, JSON.stringify({ sections: { preamble: { op: "prepend", text: "HEADER" } } }));
+		const emitScrubFile = join(tempDir, "emit-scrub.yml");
+		writeFileSync(emitScrubFile, JSON.stringify({ scope: "system+user", rules: [{ match: "Output format", action: "first" }] }));
+
+		// 1) Orthogonal emitprompt: true with emit: false injects instruction (default output tag) without rewriting history.
+		writeConfig([{ provider: model.provider, model: model.id, emitprompt: true }]);
+		await command.handler("reset", { model, ui: ui() });
+		const onlyPromptIn = [
+			head("", { preamble: "Base preamble" }),
+			{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 },
+			{ role: "assistant", provider: model.provider, api: model.api, model: model.id, stopReason: "stop", timestamp: 2, content: [{ type: "text", text: "plain reply" }] },
+		];
+		const onlyPromptOut = guard({ type: "context_with_system", messages: onlyPromptIn }, { model, ui: ui() });
+		assert.ok(onlyPromptOut?.messages, "emitprompt alone delivers");
+		assert.ok(onlyPromptOut.messages[0].sections.preamble.includes("`<output>`"), "emitprompt defaults to output tag");
+		assert.equal(onlyPromptOut.messages[2].content[0].text, "plain reply", "emit: false leaves assistant history untouched");
+		assert.equal(guard({ type: "context_with_system", messages: onlyPromptOut.messages }, { model, ui: ui() }), undefined, "emitprompt alone settles on pass 2");
+
+		// 2) Full stack: transcribe + cotprompt + emit + emitprompt + beat + turns + sections + hoist + scrub.
+		writeConfig([
+			{
+				provider: model.provider,
+				model: model.id,
+				cot: "text:think",
+				cotprompt: true,
+				emit: true,
+				emitprompt: true,
+				transcribe: true,
+				beat: true,
+				turns: emitTurnFile,
+				sections: emitSecFile,
+				hoist: true,
+				scrub: emitScrubFile,
+			},
+		]);
+		await command.handler("reset", { model, ui: ui() });
+		const fullIn = [
+			head("", { preamble: "Base preamble", cwd: "<cwd>\n/work\n</cwd>" }),
+			{ role: "user", content: [{ type: "text", text: "q1" }], timestamp: 1 },
+			{
+				role: "assistant",
+				provider: model.provider,
+				api: model.api,
+				model: model.id,
+				stopReason: "stop",
+				timestamp: 2,
+				content: [
+					{ type: "thinking", thinking: "123" },
+					{ type: "text", text: "here visible text" },
+				],
+			},
+			{ role: "user", content: [{ type: "text", text: "q2" }], timestamp: 3 },
+		];
+		const fullSnap = JSON.stringify(fullIn);
+		const fullOut1 = guard({ type: "context_with_system", messages: fullIn }, { model, ui: ui() });
+		assert.ok(fullOut1?.messages, "full emit stack delivers");
+		assert.equal(JSON.stringify(fullIn), fullSnap, "session transcript is never mutated");
+		const preambleText = fullOut1.messages[0].sections.preamble;
+		assert.ok(preambleText.includes("HEADER"), "sections prepend preserved");
+		assert.ok(preambleText.includes("Reasoning format:"), "cotprompt delivered");
+		assert.ok(preambleText.includes(`O${ZW}utput format:`), "emitprompt delivered and scrubbed");
+		assert.equal(fullOut1.messages[2].content[0].text, "<think>\nreason\n</think>\n\n<output>\npong\n</output>");
+		assert.equal(fullOut1.messages[4].content[0].text, "<think>\n123\n</think>\n\n<output>\nhere visible text\n</output>\n[turn 2]");
+		assert.equal(guard({ type: "context_with_system", messages: fullOut1.messages }, { model, ui: ui() }), undefined, "full emit stack settles on pass 2");
+
+		// Prefix stability when appending a new turn.
+		const fullIn2 = [
+			...fullIn,
+			{ role: "assistant", provider: model.provider, api: model.api, model: model.id, stopReason: "stop", timestamp: 4, content: [{ type: "text", text: "second" }] },
+			{ role: "user", content: [{ type: "text", text: "q3" }], timestamp: 5 },
+		];
+		const fullOut2 = guard({ type: "context_with_system", messages: fullIn2 }, { model, ui: ui() });
+		assert.equal(prefixStable(fullOut1.messages, fullOut2.messages), null, "appending turns keeps emit prefix byte-identical");
+
+		// Mid-session switch: switching emit tag re-renders held turns without duplicating them.
+		await command.handler("emit text:reply", { model, ui: ui() });
+		const switchedTurnOut = guard({ type: "context_with_system", messages: fullOut1.messages }, { model, ui: ui() });
+		assert.ok(switchedTurnOut?.messages, "mid-session emit tag switch re-renders");
+		assert.equal(switchedTurnOut.messages.filter((m) => m.role === "user").length, 3, "held turns are not duplicated on emit tag switch");
+		assert.equal(switchedTurnOut.messages[2].content[0].text, "<think>\nreason\n</think>\n\n<reply>\npong\n</reply>");
+		assert.equal(switchedTurnOut.messages[4].content[0].text, "<think>\n123\n</think>\n\n<reply>\nhere visible text\n</reply>\n[turn 2]");
+
+		// Tag collision detection (cot vs emit): config state preserved in panel/footer, active emit/emitprompt disabled.
+		const colUi = ui();
+		writeConfig([{ provider: model.provider, model: model.id, cot: "text:think", emit: "text:think", emitprompt: true }]);
+		await command.handler("reset", { model, ui: colUi });
+		assert.ok(colUi.notes.some((n) => n[1].includes("collides with cot")), "collision reported");
+		const colStatus = lastStatus(colUi);
+		assert.ok(colStatus?.includes("\u{1F4E6}") && colStatus?.includes("\u{1F4CB}") && colStatus?.endsWith("!"), "collision preserves both glyphs and lights ! in footer");
+		const colOut = guard({ type: "context_with_system", messages: onlyPromptIn }, { model, ui: colUi });
+		assert.equal(colOut, undefined, "colliding emit/emitprompt leaves request unchanged");
+
+		// Cross-rule tag isolation: both emit: true and emit: false + emitprompt: true protect default output tag from another rule's cot.
+		writeConfig([
+			{ provider: "other-provider", model: "other-model", cot: "text:output" },
+			{ provider: model.provider, model: model.id, cot: "text:think", emit: false, emitprompt: true, transcribe: true },
+		]);
+		await command.handler("reset", { model, ui: ui() });
+		const isoIn = [
+			head(""),
+			{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 },
+			{
+				role: "assistant",
+				provider: model.provider,
+				api: model.api,
+				model: model.id,
+				stopReason: "stop",
+				timestamp: 2,
+				content: [{ type: "text", text: "<output>\nkept visible\n</output>" }],
+			},
+		];
+		const isoOut = guard({ type: "context_with_system", messages: isoIn }, { model, ui: ui() });
+		assert.equal(isoOut.messages[2].content[0].text, "<output>\nkept visible\n</output>", "emitprompt default output tag is not hijacked by another rule's cot");
+
+		// Mid-session tag migration between cot and emit does not duplicate held turns.
+		writeConfig([{ provider: model.provider, model: model.id, cot: "text:think", emit: "text:output", turns: emitTurnFile }]);
+		await command.handler("reset", { model, ui: ui() });
+		const mig1 = guard({ type: "context_with_system", messages: [head(""), { role: "user", content: [{ type: "text", text: "u" }], timestamp: 1 }] }, { model, ui: ui() });
+		assert.equal(mig1.messages.filter((m) => m.role === "user").length, 2);
+		await command.handler("cot text:output", { model, ui: ui() });
+		await command.handler("emit text:reply", { model, ui: ui() });
+		const mig2 = guard({ type: "context_with_system", messages: mig1.messages }, { model, ui: ui() });
+		assert.equal(mig2.messages.filter((m) => m.role === "user").length, 2, "cot/emit tag migration does not duplicate held turns");
+		await command.handler("cot text:reason", { model, ui: ui() });
+		await command.handler("emit text:think", { model, ui: ui() });
+		const mig3 = guard({ type: "context_with_system", messages: mig2.messages }, { model, ui: ui() });
+		assert.equal(mig3.messages.filter((m) => m.role === "user").length, 2, "reverse cot/emit tag migration does not duplicate held turns");
+
+		// Mid-session enabling emitprompt after cotprompt does not duplicate cotprompt (both preamble & persona modes).
+		writeConfig([{ provider: model.provider, model: model.id, cotprompt: true, emitprompt: false }]);
+		await command.handler("reset", { model, ui: ui() });
+		const gp1 = guard({ type: "context_with_system", messages: [head("", { preamble: "PRE" }), { role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 }] }, { model, ui: ui() });
+		await command.handler("emitprompt on", { model, ui: ui() });
+		const gp2 = guard({ type: "context_with_system", messages: gp1.messages }, { model, ui: ui() });
+		assert.equal(gp2.messages[0].sections.preamble.split("Reasoning format:").length - 1, 1, "enabling emitprompt mid-session does not duplicate cotprompt in preamble");
+		assert.ok(gp2.messages[0].sections.preamble.includes("Output format:"), "emitprompt appended cleanly");
+		assert.equal(guard({ type: "context_with_system", messages: gp2.messages }, { model, ui: ui() }), undefined, "combined guidance settles on pass 3");
+
+		// Reverse direction: enabling cotprompt after emitprompt does not duplicate emitprompt (both preamble & persona modes).
+		writeConfig([{ provider: model.provider, model: model.id, cotprompt: false, emitprompt: true }]);
+		await command.handler("reset", { model, ui: ui() });
+		const rgp1 = guard({ type: "context_with_system", messages: [head("", { preamble: "PRE" }), { role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 }] }, { model, ui: ui() });
+		await command.handler("cotprompt on", { model, ui: ui() });
+		const rgp2 = guard({ type: "context_with_system", messages: rgp1.messages }, { model, ui: ui() });
+		assert.equal(rgp2.messages[0].sections.preamble.split("Output format:").length - 1, 1, "enabling cotprompt after emitprompt does not duplicate emitprompt in preamble");
+		assert.ok(rgp2.messages[0].sections.preamble.indexOf("Reasoning format:") < rgp2.messages[0].sections.preamble.indexOf("Output format:"), "canonical cotprompt -> emitprompt order preserved");
+		assert.equal(guard({ type: "context_with_system", messages: rgp2.messages }, { model, ui: ui() }), undefined, "reverse combined guidance settles on pass 3");
+
+		const emitPersonaFile = join(tempDir, "emit-persona.md");
+		writeFileSync(emitPersonaFile, "PERSONA_TEXT\n");
+		writeConfig([{ provider: model.provider, model: model.id, persona: emitPersonaFile, cotprompt: false, emitprompt: true }]);
+		await command.handler("reset", { model, ui: ui() });
+		const pgp1 = guard({ type: "context_with_system", messages: [head("SYS"), { role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 }] }, { model, ui: ui() });
+		await command.handler("cotprompt on", { model, ui: ui() });
+		const pgp2 = guard({ type: "context_with_system", messages: pgp1.messages }, { model, ui: ui() });
+		assert.equal(pgp2.messages[0].content.split("Output format:").length - 1, 1, "enabling cotprompt after emitprompt does not duplicate emitprompt with persona");
+		assert.ok(pgp2.messages[0].content.indexOf("Reasoning format:") < pgp2.messages[0].content.indexOf("Output format:"), "persona canonical cotprompt -> emitprompt order preserved");
+		assert.equal(guard({ type: "context_with_system", messages: pgp2.messages }, { model, ui: ui() }), undefined, "persona reverse combined guidance settles on pass 3");
+
+		// session_start clears seenEmitNames so previous session tags do not leak into a new session.
+		await command.handler("emit text:ephemeral", { model, ui: ui() });
+		writeConfig([{ provider: model.provider, model: model.id, emit: "text:output" }]);
+		await command.handler("reset", { model, ui: ui() });
+		await start({}, { model, ui: ui() });
+		const leakIn = [
+			head(""),
+			{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 },
+			{ role: "assistant", provider: model.provider, api: model.api, model: model.id, stopReason: "stop", timestamp: 2, content: [{ type: "text", text: "<ephemeral>keep</ephemeral>" }] },
+		];
+		const leakOut = guard({ type: "context_with_system", messages: leakIn }, { model, ui: ui() });
+		assert.equal(leakOut.messages[2].content[0].text, "<output>\n<ephemeral>keep</ephemeral>\n</output>", "session_start clears seenEmitNames");
+	}
+	console.log("ok emit");
 
 	writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, persona: true }]);
 	await command.handler("reset", { model: LEVIATHAN, ui: ui() });

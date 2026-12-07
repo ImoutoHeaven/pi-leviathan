@@ -11,7 +11,9 @@
 		"cotprompt": false,
 		"hoist": false,
 		"prune": false,
-		"sections": false
+		"sections": false,
+		"emit": false,
+		"emitprompt": false
 	},
 	"inherit": "keyed",
 	"rules": [

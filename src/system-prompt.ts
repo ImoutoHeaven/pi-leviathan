@@ -1,6 +1,6 @@
 import { basename } from "node:path";
 import { KEPT_SECTION } from "./hoist.js";
-import { guidanceAligned, personaAligned, personaWitness } from "./scrub-align.js";
+import { guidanceAligned, guidanceWitness, personaAligned, personaWitness } from "./scrub-align.js";
 import { scrubText } from "./scrub.js";
 import { report, type CotForm, type Decision, type State } from "./state.ts";
 
@@ -50,16 +50,48 @@ export function cotPromptText(cot: CotForm): string {
 	return `Reasoning format: write each reasoning step as \`<${cot.name}>\` reasoning \`</${cot.name}>\` at the head of the reply, then the reply after the closing tag. Do not use any other reasoning tag.`;
 }
 
-function cotPromptPlace(existing: string, block: string, spec: any) {
-	if (guidanceAligned(block, existing, spec)) return undefined;
-	return existing ? `${existing}\n\n${block}` : block;
+export function emitPromptText(tag: string): string {
+	return `Output format: wrap every visible reply text in \`<${tag}>\` and \`</${tag}>\` tags. Do not wrap tool calls or reasoning tags inside \`<${tag}>\`, and do not use any other output tag.`;
+}
+
+export function guidanceParts(cotprompt: boolean, cot: CotForm, emitprompt: boolean, emitTag: string): string[] {
+	const parts: string[] = [];
+	if (cotprompt) parts.push(cotPromptText(cot));
+	if (emitprompt) parts.push(emitPromptText(emitTag));
+	return parts;
+}
+
+export function guidanceLabel(current: Decision): string {
+	return current.cotprompt && current.emitPromptActive
+		? "cotprompt/emitprompt"
+		: current.emitPromptActive
+			? "emitprompt"
+			: "cotprompt";
+}
+
+function appendGuidance(existing: string, parts: string[], spec: any) {
+	if (parts.length === 0) return undefined;
+	const whole = parts.join("\n\n");
+	if (guidanceAligned(whole, existing, spec)) return undefined;
+	if (parts.length === 2) {
+		if (guidanceAligned(parts[0], existing, spec)) {
+			return existing ? `${existing}\n\n${parts[1]}` : parts[1];
+		}
+		const seenEmit = guidanceWitness(parts[1], existing, spec);
+		if (seenEmit !== undefined) {
+			const headPart = seenEmit.slice(0, seenEmit.length - parts[1].length);
+			const combined = `${headPart}${parts[0]}\n\n${parts[1]}`;
+			return spec ? scrubText(combined, spec) : combined;
+		}
+	}
+	return existing ? `${existing}\n\n${whole}` : whole;
 }
 
 export function applySystemPrompt(
 	s: State,
 	ctx: any,
 	current: Decision,
-	block: string,
+	parts: string[],
 	marked: any[],
 	work: any[],
 	next: any[] | undefined,
@@ -67,12 +99,13 @@ export function applySystemPrompt(
 ) {
 	let delivered = false;
 	let prompted = false;
+	const block = parts.join("\n\n");
 	if (!(current.text || block) || forced) return { next, delivered, prompted };
 
 	const at = leadingSystem(marked);
 	const target = at < 0 ? undefined : next === undefined ? marked[at] : next[at];
 	const existing = target ? headText(target.content) : undefined;
-	const label = current.text ? basename(current.persona as string) : "cotprompt";
+	const label = current.text ? basename(current.persona as string) : guidanceLabel(current);
 	if (existing === undefined) {
 		report(
 			s,
@@ -96,22 +129,34 @@ export function applySystemPrompt(
 		if (personaAligned(prefix, existing, current.scrub)) {
 			content = existing;
 		} else {
-			const seen = personaWitness(current.text, existing, current.scrub);
-			if (seen !== undefined) {
+			const withCot = parts.length === 2 ? `${current.text}\n\n${parts[0]}` : "";
+			const seenWithCot = withCot ? personaWitness(withCot, existing, current.scrub) : undefined;
+			const withEmit = parts.length === 2 ? `${current.text}\n\n${parts[1]}` : "";
+			const seenWithEmit = seenWithCot === undefined && withEmit ? personaWitness(withEmit, existing, current.scrub) : undefined;
+			if (seenWithCot !== undefined) {
+				const splitAt = withCot.length;
+				content = scrubText(`${seenWithCot.slice(0, splitAt)}\n\n${parts[1]}${seenWithCot.slice(splitAt)}`, current.scrub);
+			} else if (seenWithEmit !== undefined) {
 				const splitAt = current.text.length;
-				content = block ? scrubText(`${seen.slice(0, splitAt)}\n\n${block}${seen.slice(splitAt)}`, current.scrub) : existing;
+				content = scrubText(`${seenWithEmit.slice(0, splitAt)}\n\n${parts[0]}${seenWithEmit.slice(splitAt)}`, current.scrub);
 			} else {
-				content = existing ? `${prefix}\n\n${existing}` : prefix;
+				const seen = personaWitness(current.text, existing, current.scrub);
+				if (seen !== undefined) {
+					const splitAt = current.text.length;
+					content = block ? scrubText(`${seen.slice(0, splitAt)}\n\n${block}${seen.slice(splitAt)}`, current.scrub) : existing;
+				} else {
+					content = existing ? `${prefix}\n\n${existing}` : prefix;
+				}
 			}
 		}
 		prompted = block !== "";
 		delivered = true;
 	} else if (block) {
 		if (sections && typeof sections[KEPT_SECTION] === "string") {
-			const written = cotPromptPlace(sections[KEPT_SECTION], block, current.scrub);
+			const written = appendGuidance(sections[KEPT_SECTION], parts, current.scrub);
 			if (written !== undefined) sections = { ...sections, [KEPT_SECTION]: written };
 		} else {
-			const written = cotPromptPlace(content, block, current.scrub);
+			const written = appendGuidance(content, parts, current.scrub);
 			if (written !== undefined) content = written;
 		}
 		prompted = true;

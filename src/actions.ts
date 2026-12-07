@@ -237,6 +237,7 @@ export function panel(s: State, ctx: any) {
 	if (current.gateError) rows.push(["gate error", current.gateError]);
 	if (current.pruneError) rows.push(["prune error", current.pruneError]);
 	if (current.sectionsError) rows.push(["sections error", current.sectionsError]);
+	if (current.emitError) rows.push(["emit error", current.emitError]);
 
 	const width = Math.max(...rows.map(([name]) => name.length)) + 2;
 	const head = rows.map(([name, value, note]) => `${name.padEnd(width)}${value}${note ? `  ${note}` : ""}`).join("\n");

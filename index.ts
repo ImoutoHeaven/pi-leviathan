@@ -27,6 +27,7 @@ export default function leviathan(pi: ExtensionAPI) {
 		s.pruned.clear();
 		s.pruneFailed = false;
 		s.seenCotNames.clear();
+		s.seenEmitNames.clear();
 		releaseForced(s);
 		s.options = null;
 		s.request = null;

@@ -12,6 +12,7 @@ const SLOT_VALUES: Record<string, readonly string[]> = Object.freeze({
 	cot: ["text:think", "toolcall:think", "default"],
 	transcribe: ["on", "off", "strict", "default"],
 	hoist: ["on", "off", "before", "after", "default"],
+	emit: ["on", "off", "text:output", "default"],
 });
 const SWITCH_VALUES = Object.freeze(["on", "off", "default"]);
 
@@ -34,6 +35,7 @@ const SLOT_USAGE: Record<string, string> = Object.freeze({
 	hoist: "hoist on|off|before|after|default",
 	prune: "prune on|off|<path>|default",
 	sections: "sections on|off|<path>|default",
+	emit: "emit on|off|text:<tag>|default",
 });
 
 const USAGE = [

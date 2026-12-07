@@ -1,5 +1,6 @@
 import { basename } from "node:path";
 import { cotPair, cotText, pairId, zeroUsage } from "./cot.js";
+import { emitText } from "./emit.js";
 import { cachedFile, parseYamlDocuments } from "./yaml-cache.js";
 
 const KEYS = ["user", "assistant", "result"];
@@ -117,7 +118,7 @@ export function parseTurns(text) {
 	return { specs };
 }
 
-export function toMessages(specs, { provider, api, model, cot }) {
+export function toMessages(specs, { provider, api, model, cot, emit = null }) {
 	const messages = [];
 	const stamp = { provider, api, model };
 	let lastCall = null;
@@ -146,7 +147,8 @@ export function toMessages(specs, { provider, api, model, cot }) {
 		}
 		const content = [];
 		const fence = cotValue && cot?.form !== "toolcall" ? cotText(cotValue, cot.name) : "";
-		const visible = [fence, text].filter(Boolean).join("\n\n");
+		const body = text && emit ? emitText(text, emit.name) : text;
+		const visible = [fence, body].filter(Boolean).join("\n\n");
 		if (visible) content.push({ type: "text", text: visible });
 		if (spec.call) {
 			lastCall = `tc_${index}`;
