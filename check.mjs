@@ -8805,6 +8805,25 @@ const hoistText = (messages) =>
 	];
 	assert.equal(hoistSections(legacyFirst), undefined, "legacy closing block without trailing newlines stays a fixed point");
 
+	// When a new hoistable section is merged into a legacy prefix, the closing block normalizes to
+	// include the blank-line separator so it never glues onto the user text.
+	const legacyWithExtra = [
+		{ ...legacyFirst[0], sections: { ...legacyFirst[0].sections, extra: "<extra>\nE\n</extra>" } },
+		legacyFirst[1],
+	];
+	const legacyMerged = hoistSections(legacyWithExtra);
+	assert.ok(legacyMerged, "merging a new section into a legacy hoist prefix produces an update");
+	assert.deepEqual(legacyMerged[0].sections, { [PREAMBLE]: STOCK_PREAMBLE }, "head keeps only the preamble after legacy merge");
+	assert.deepEqual(
+		legacyMerged[1].content.slice(1, -2).map((part) => part.text),
+		["<cwd>\nC\n</cwd>", "<skills>\nS\n</skills>", "<extra>\nE\n</extra>"],
+		"merged section keeps its own block in order",
+	);
+	assert.equal(legacyMerged[1].content.at(-2).text, `</${BLOCK_TAG}>\n\n`, "legacy closing block normalizes to include blank-line separator on merge");
+	assert.equal(hoistText([legacyMerged[1]]).includes(`</${BLOCK_TAG}>\n\none`), true, "normalized closing tag never glues onto user text");
+	assert.equal(legacyMerged[1].content.at(-1).text, "one", "user text block stays intact after legacy merge");
+	assert.equal(hoistSections(legacyMerged), undefined, "merged legacy transcript settles as a fixed point");
+
 	// Idempotence and prefix stability on the slot's own output.
 	assert.equal(hoistSections(first), undefined, "projecting a projection changes nothing");
 	const grown = [...first, { role: "assistant", content: [{ type: "text", text: "a" }], timestamp: 2 }, hoistTurn("two")];
@@ -8992,6 +9011,32 @@ console.log("ok hoist leaves the other slots alone");
 	assert.ok(tagScrubbed, "tag-scrubbed before-mode request lays out");
 	assert.equal(guardRun(tagScrubbed), undefined, "tag-scrubbed before-mode request is a fixed point on second pass");
 
+	// Legacy scrubbed closing block on `turns[0]` (`before` mode): stays a fixed point when unchanged,
+	// and normalizes to the scrubbed blank-line closing block when a new section is merged.
+	const legacyTagClose = tagScrubbed[1].content.at(-2).text.replace(/\n\n$/, "");
+	assert.notEqual(legacyTagClose, tagScrubbed[1].content.at(-2).text, "scrubbed closing block ends with blank-line separator");
+	const legacyTagScrubbed = [
+		tagScrubbed[0],
+		{
+			...tagScrubbed[1],
+			content: tagScrubbed[1].content.map((part, idx) =>
+				idx === tagScrubbed[1].content.length - 2 ? { type: "text", text: legacyTagClose } : part,
+			),
+		},
+		...tagScrubbed.slice(2),
+	];
+	assert.equal(guardRun(legacyTagScrubbed), undefined, "legacy scrubbed closing block on turns[0] stays a fixed point when unchanged");
+	const legacyTagMerged = guardRun([
+		{ ...legacyTagScrubbed[0], sections: { ...legacyTagScrubbed[0].sections, extra: "<extra>\nE\n</extra>" } },
+		...legacyTagScrubbed.slice(1),
+	])?.messages;
+	assert.ok(legacyTagMerged, "merging extra section into legacy scrubbed turns[0] lays out");
+	assert.equal(legacyTagMerged[1].content.at(-2).text, tagScrubbed[1].content.at(-2).text, "legacy scrubbed closing block normalizes with trailing newlines on merge");
+	assert.equal(legacyTagMerged[1].content.at(-3).text, "<extra>\nE\n</extra>", "merged extra section keeps its own block ahead of closing tag");
+	assert.equal(legacyTagMerged[1].content.at(-1).text, "FAB q1", "turns[0] text stays intact after legacy scrubbed merge");
+	assert.equal(JSON.stringify(legacyTagMerged.slice(2)), JSON.stringify(tagScrubbed.slice(2)), "subsequent turns stay untouched after legacy scrubbed merge");
+	assert.equal(guardRun(legacyTagMerged), undefined, "merged legacy scrubbed turns[0] settles as a fixed point");
+
 	// A leading system message ahead of the fabrication moves the splice; the layout follows it.
 	writeConfig([{ provider: LEVIATHAN.provider, model: LEVIATHAN.id, turns: turnsFile, hoist: "after" }]);
 	await run(LEVIATHAN);
@@ -9026,6 +9071,30 @@ console.log("ok hoist holds its shape on a steady-state request");
 	const custom = { role: "custom", customType: "team", content: "steer", display: false, timestamp: 2 };
 	const hosted = guardRun([plain, custom, hoistTurn()])?.messages;
 	assert.match(hosted[1].content.slice(0, -1).map((part) => part.text).join("\n"), /cwd-rewritten/, "a custom host keeps the rewritten bytes");
+
+	// Legacy closing block on a custom host: stays a fixed point when unchanged, and normalizes with
+	// trailing newlines while preserving scrub provenance and custom text when a new section merges.
+	const legacyCustom = [
+		hosted[0],
+		{
+			...hosted[1],
+			content: hosted[1].content.map((part, idx) =>
+				idx === hosted[1].content.length - 2 ? { type: "text", text: `</${BLOCK_TAG}>` } : part,
+			),
+		},
+		hosted[2],
+	];
+	assert.equal(guardRun(legacyCustom), undefined, "legacy closing block on custom host stays a fixed point when unchanged");
+	const legacyCustomMerged = guardRun([
+		{ ...legacyCustom[0], sections: { ...legacyCustom[0].sections, extra: "<extra>\nCWDWORD\n</extra>" } },
+		...legacyCustom.slice(1),
+	])?.messages;
+	assert.ok(legacyCustomMerged, "merging extra section into legacy custom host produces an update");
+	assert.equal(legacyCustomMerged[1].content.at(-2).text, `</${BLOCK_TAG}>\n\n`, "custom host legacy closing block normalizes on merge");
+	assert.match(legacyCustomMerged[1].content.at(-3).text, /cwd-rewritten/, "merged section on custom host keeps system-scoped scrub rewrite");
+	assert.equal(legacyCustomMerged[1].content.at(-1).text, "steer", "custom host original text block stays intact");
+	assert.equal(hoistText([legacyCustomMerged[1]]).includes(`</${BLOCK_TAG}>\n\nsteer`), true, "custom host closing tag never glues onto custom text");
+	assert.equal(guardRun(legacyCustomMerged), undefined, "merged legacy custom host settles as a fixed point");
 }
 console.log("ok hoist keeps the scrub provenance");
 

@@ -1,6 +1,9 @@
 export const KEPT_SECTION = "preamble";
 export const BLOCK_TAG = "system_context";
 
+const OPEN_TAG = `<${BLOCK_TAG}>`;
+const CLOSE_TAG = `</${BLOCK_TAG}>\n\n`;
+const LEGACY_CLOSE_TAG = `</${BLOCK_TAG}>`;
 const MERGE_ROLES = new Set(["user", "custom"]);
 
 function contentText(content) {
@@ -51,15 +54,23 @@ export function canHoist(messages, headIndex = 0, spec = {}) {
 	return messages.some((message, index) => index >= start && MERGE_ROLES.has(message?.role));
 }
 
+function normalizeCloseBlock(closePart, matcher) {
+	if (closePart.text === CLOSE_TAG) return closePart;
+	if (matcher) {
+		const rewrittenClose = matcher(CLOSE_TAG);
+		if (closePart.text === rewrittenClose) return closePart;
+		if (closePart.text === LEGACY_CLOSE_TAG) return { ...closePart, text: CLOSE_TAG };
+		return { ...closePart, text: rewrittenClose };
+	}
+	return { ...closePart, text: CLOSE_TAG };
+}
+
 export function splitHoistPrefix(message, spec = {}) {
 	if (!Array.isArray(message?.content) || message.content.length < 3) return null;
-	const rawOpen = `<${BLOCK_TAG}>`;
-	const rawClose = `</${BLOCK_TAG}>\n\n`;
-	const legacyClose = `</${BLOCK_TAG}>`;
-	const openForms = spec.rewrite ? new Set([rawOpen, spec.rewrite(rawOpen)]) : new Set([rawOpen]);
+	const openForms = spec.rewrite ? new Set([OPEN_TAG, spec.rewrite(OPEN_TAG)]) : new Set([OPEN_TAG]);
 	const closeForms = spec.rewrite
-		? new Set([rawClose, legacyClose, spec.rewrite(rawClose), spec.rewrite(legacyClose)])
-		: new Set([rawClose, legacyClose]);
+		? new Set([CLOSE_TAG, LEGACY_CLOSE_TAG, spec.rewrite(CLOSE_TAG), spec.rewrite(LEGACY_CLOSE_TAG)])
+		: new Set([CLOSE_TAG, LEGACY_CLOSE_TAG]);
 	const open = message.content[0];
 	if (open?.type !== "text" || !openForms.has(open.text)) return null;
 	const closeIndex = message.content.findIndex(
@@ -108,7 +119,7 @@ export function hoistSections(messages, spec = {}) {
 	const host = messages[target];
 	const written = hoisted.map((value) => (spec.rewrite ? spec.rewrite(value, host?.role) : value));
 	const parts = written.map((text) => ({ type: "text", text }));
-	const block = [{ type: "text", text: `<${BLOCK_TAG}>` }, ...parts, { type: "text", text: `</${BLOCK_TAG}>\n\n` }];
+	const block = [{ type: "text", text: OPEN_TAG }, ...parts, { type: "text", text: CLOSE_TAG }];
 	const output = [nextHead];
 
 	for (const [index, message] of messages.slice(1).entries()) {
@@ -122,7 +133,8 @@ export function hoistSections(messages, spec = {}) {
 			const matcher = spec.matchRewrite ?? (spec.rewrite ? (text) => spec.rewrite(text, message.role) : undefined);
 			const split = splitHoistPrefix(message, matcher ? { rewrite: matcher } : undefined);
 			if (split) {
-				output.push({ ...message, content: [...split.prefix.slice(0, -1), ...parts, split.prefix.at(-1), ...split.rest] });
+				const close = normalizeCloseBlock(split.prefix.at(-1), matcher);
+				output.push({ ...message, content: [...split.prefix.slice(0, -1), ...parts, close, ...split.rest] });
 			} else {
 				output.push({ ...message, content: [...block, ...existing] });
 			}
