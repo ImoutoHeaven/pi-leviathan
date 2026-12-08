@@ -70,44 +70,58 @@ function compileTemplate(text, sectionName) {
 	return { tokens: Object.freeze(tokens), sectionRefs: Object.freeze(sectionRefs), usesCwd };
 }
 
-function buildSkeleton(tokens, op) {
-	const chunks = [];
-	for (const token of tokens) {
-		if (token.kind !== "literal") continue;
-		const chunk = token.value.trim();
-		if (chunk.length > 0) chunks.push(chunk);
-	}
-	if (chunks.length === 0) return null;
-	const first = tokens[0];
-	const last = tokens[tokens.length - 1];
-	return Object.freeze({
-		chunks: Object.freeze(chunks),
-		anchorStart: op !== "append" && first?.kind === "literal" && first.value.trim().length > 0,
-		anchorEnd: op !== "prepend" && last?.kind === "literal" && last.value.trim().length > 0,
-	});
-}
-
 function matchesSkeleton(skeleton, body) {
 	if (!skeleton) return false;
 	const text = body.trim();
-	const { chunks, anchorStart, anchorEnd } = skeleton;
-	let cursor = 0;
+	const { chunks, anchorStart, anchorEnd, startBoundary, endBoundary } = skeleton;
+	const n = chunks.length;
+
+	const matchRest = (startIdx, cursor) => {
+		const endLimit = anchorEnd || endBoundary ? n - 1 : n;
+		for (let i = startIdx; i < endLimit; i++) {
+			const hit = text.indexOf(chunks[i], cursor);
+			if (hit < 0) return false;
+			cursor = hit + chunks[i].length;
+		}
+		if (anchorEnd) {
+			const last = chunks[n - 1];
+			const endAt = text.length - last.length;
+			return endAt >= cursor && text.endsWith(last);
+		}
+		if (endBoundary) {
+			const last = chunks[n - 1];
+			for (let hit = text.indexOf(last, cursor); hit >= 0; hit = text.indexOf(last, hit + 1)) {
+				const after = hit + last.length;
+				if (after === text.length || text.startsWith("\n\n", after)) return true;
+			}
+			return false;
+		}
+		return true;
+	};
+
 	if (anchorStart) {
 		if (!text.startsWith(chunks[0])) return false;
-		cursor = chunks[0].length;
+		if (n === 1) {
+			if (anchorEnd) return text === chunks[0];
+			if (endBoundary) return text.length === chunks[0].length || text.startsWith("\n\n", chunks[0].length);
+			return true;
+		}
+		return matchRest(1, chunks[0].length);
 	}
-	const endLimit = anchorEnd ? chunks.length - 1 : chunks.length;
-	for (let i = anchorStart ? 1 : 0; i < endLimit; i++) {
-		const hit = text.indexOf(chunks[i], cursor);
-		if (hit < 0) return false;
-		cursor = hit + chunks[i].length;
+	if (startBoundary) {
+		const first = chunks[0];
+		if (n === 1 && anchorEnd) {
+			const endAt = text.length - first.length;
+			return endAt >= 0 && text.endsWith(first) && (endAt === 0 || (endAt >= 2 && text.startsWith("\n\n", endAt - 2)));
+		}
+		for (let hit = text.indexOf(first, 0); hit >= 0; hit = text.indexOf(first, hit + 1)) {
+			if (hit > 0 && !(hit >= 2 && text.startsWith("\n\n", hit - 2))) continue;
+			// matchRest is monotonic in cursor: if the earliest boundary hit fails, no later hit can succeed.
+			return matchRest(1, hit + first.length);
+		}
+		return false;
 	}
-	if (anchorEnd) {
-		const last = chunks[chunks.length - 1];
-		const endAt = text.length - last.length;
-		if (endAt < cursor || !text.endsWith(last)) return false;
-	}
-	return true;
+	return matchRest(0, 0);
 }
 
 function readEntry(name, entry) {
@@ -135,7 +149,6 @@ function readEntry(name, entry) {
 				tokens: null,
 				sectionRefs: Object.freeze([]),
 				usesCwd: false,
-				skeleton: null,
 			}),
 		};
 	}
@@ -159,7 +172,6 @@ function readEntry(name, entry) {
 			tokens: compiled.tokens,
 			sectionRefs: compiled.sectionRefs,
 			usesCwd: compiled.usesCwd,
-			skeleton: buildSkeleton(compiled.tokens, entry.op),
 		}),
 	};
 }
@@ -317,25 +329,102 @@ function hoistedHasNamedSection(hoisted, name, scrubSpec) {
 	return findHoistedSectionBody(hoisted, name, scrubSpec) !== null;
 }
 
+function isConsumedSection(name, rawSections, spec, hoisted, scrubSpec) {
+	if (rawSections && typeof rawSections[name] === "string") return false;
+	return spec.byName.get(name)?.op === "remove" || hoistedHasNamedSection(hoisted, name, scrubSpec);
+}
+
 function hasConsumedSectionRef(rule, rawSections, spec, hoisted, scrubSpec, hasExplicitCwd) {
 	const refs = rule.usesCwd && !hasExplicitCwd ? [...rule.sectionRefs, "cwd"] : rule.sectionRefs;
 	if (refs.length === 0) return false;
-	for (const ref of refs) {
-		if (rawSections && typeof rawSections[ref] === "string") continue;
-		if (spec.byName.get(ref)?.op === "remove" || hoistedHasNamedSection(hoisted, ref, scrubSpec)) return true;
-	}
-	return false;
+	return refs.some((ref) => isConsumedSection(ref, rawSections, spec, hoisted, scrubSpec));
 }
 
-function matchesPriorExpansion(rule, value, scrubSpec, guidanceBlock = "") {
-	if (!rule.skeleton) return false;
+function makeSkeleton(chunks, op, startsFixed, endsFixed) {
+	return {
+		chunks,
+		anchorStart: op !== "append" && startsFixed,
+		anchorEnd: op !== "prepend" && endsFixed,
+		startBoundary: op === "append" && startsFixed,
+		endBoundary: op === "prepend" && endsFixed,
+	};
+}
+
+function buildRuntimeSkeletons(rule, scalarValues, rawSections, spec, hoisted, scrubSpec, hasExplicitCwd) {
+	if (!rule.tokens) return null;
+	const segments = [""];
+	let decodedRetained = false;
+	for (const token of rule.tokens) {
+		if (token.kind === "literal") {
+			segments[segments.length - 1] += token.value;
+		} else if (token.kind === "scalar") {
+			if (token.name === "cwd" && !hasExplicitCwd && isConsumedSection("cwd", rawSections, spec, hoisted, scrubSpec)) {
+				segments.push("");
+			} else {
+				segments[segments.length - 1] += scalarValues[token.name] ?? "";
+			}
+		} else if (token.kind === "section") {
+			if (rawSections && typeof rawSections[token.name] === "string") {
+				const raw = rawSections[token.name];
+				const decoded = scrubSpec ? stripScrub(raw, scrubSpec) : raw;
+				const usedDecoded = Boolean(scrubSpec) && decoded !== raw && scrubText(decoded, scrubSpec) === raw;
+				if (usedDecoded) decodedRetained = true;
+				segments[segments.length - 1] += tagShell(token.name, usedDecoded ? decoded : raw, scrubSpec).body;
+			} else if (isConsumedSection(token.name, rawSections, spec, hoisted, scrubSpec)) {
+				segments.push("");
+			}
+		}
+	}
+	segments[0] = segments[0].trimStart();
+	segments[segments.length - 1] = segments[segments.length - 1].trimEnd();
+
+	const chunks = segments.filter((seg) => seg.trim().length > 0);
+	if (chunks.length === 0) return null;
+	const startsFixed = segments[0].trim().length > 0;
+	const endsFixed = segments[segments.length - 1].trim().length > 0;
+	const leadTrim = !startsFixed && chunks[0].trimStart() !== chunks[0];
+	const trailTrim = !endsFixed && chunks[chunks.length - 1].trimEnd() !== chunks[chunks.length - 1];
+
+	const variants = [];
+	for (const leadEmpty of leadTrim ? [false, true] : [false]) {
+		for (const trailEmpty of trailTrim ? [false, true] : [false]) {
+			const next = chunks.slice();
+			if (leadEmpty) next[0] = next[0].trimStart();
+			if (trailEmpty) next[next.length - 1] = next[next.length - 1].trimEnd();
+			variants.push(makeSkeleton(next, rule.op, startsFixed || leadEmpty, endsFixed || trailEmpty));
+		}
+	}
+	return { variants, decodedRetained };
+}
+
+function matchesPriorExpansion(rule, value, scalars, rawSections, spec, hoisted, scrubSpec, guidanceBlock = "") {
+	const built = buildRuntimeSkeletons(rule, scalars.values, rawSections, spec, hoisted, scrubSpec, scalars.hasExplicitCwd);
+	if (!built) return false;
+	const { variants, decodedRetained } = built;
 	const detached = rule.name === KEPT_SECTION ? detachTrailingGuidance(value, guidanceBlock, scrubSpec).body : value;
 	const shell = tagShell(rule.name, detached, scrubSpec);
-	if (matchesSkeleton(rule.skeleton, shell.body)) return true;
+	if (variants.some((skeleton) => matchesSkeleton(skeleton, shell.body))) return true;
 	if (scrubSpec) {
+		if (variants.some((skeleton) => matchesSkeleton({ ...skeleton, chunks: skeleton.chunks.map((c) => scrubText(c, scrubSpec)) }, shell.body))) {
+			return true;
+		}
 		const decoded = stripScrub(detached, scrubSpec);
-		if (decoded !== detached && scrubText(decoded, scrubSpec) === detached) {
-			if (matchesSkeleton(rule.skeleton, tagShell(rule.name, decoded, null).body)) return true;
+		const targetDecoded = decoded !== detached && scrubText(decoded, scrubSpec) === detached;
+		const hasIgnoreCase = Boolean(scrubSpec.rules?.some((entry) => entry.framed && entry.ignoreCase));
+		if (targetDecoded) {
+			const decodedBody = tagShell(rule.name, decoded, null).body;
+			if (variants.some((skeleton) => matchesSkeleton(skeleton, decodedBody))) return true;
+			if (hasIgnoreCase) {
+				const lowerBody = decodedBody.toLowerCase();
+				if (variants.some((skeleton) => matchesSkeleton({ ...skeleton, chunks: skeleton.chunks.map((c) => c.toLowerCase()) }, lowerBody))) {
+					return true;
+				}
+			}
+		} else if (decodedRetained && hasIgnoreCase) {
+			const lowerBody = shell.body.toLowerCase();
+			if (variants.some((skeleton) => matchesSkeleton({ ...skeleton, chunks: skeleton.chunks.map((c) => c.toLowerCase()) }, lowerBody))) {
+				return true;
+			}
 		}
 	}
 	return false;
@@ -457,7 +546,7 @@ function patchLeadingSystem(message, spec, scrubSpec, hoisted, guidanceBlock, sc
 			// already matches this rule's template skeleton, keep it intact for idempotence.
 			if (
 				hasConsumedSectionRef(rule, existing, spec, hoisted, scrubSpec, scalars.hasExplicitCwd) &&
-				matchesPriorExpansion(rule, value, scrubSpec, guidanceBlock)
+				matchesPriorExpansion(rule, value, scalars, existing, spec, hoisted, scrubSpec, guidanceBlock)
 			) {
 				nextSections[name] = value;
 				continue;
@@ -523,7 +612,7 @@ function patchLaterSystem(message, spec, scrubSpec, rawHeadSections, scalars, ho
 		}
 		if (
 			hasConsumedSectionRef(rule, rawHeadSections, spec, hoisted, scrubSpec, scalars.hasExplicitCwd) &&
-			matchesPriorExpansion(rule, value, scrubSpec)
+			matchesPriorExpansion(rule, value, scalars, rawHeadSections, spec, hoisted, scrubSpec)
 		) {
 			nextSections[name] = value;
 			continue;

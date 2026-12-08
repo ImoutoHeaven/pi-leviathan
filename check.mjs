@@ -9939,8 +9939,185 @@ console.log("ok prune");
 					},
 				}),
 			).spec;
-			const litFreeOut = applySections([head("", { preamble: "StockPreamble" })], litFreeSpec, null, { vars: { model: "m1" } });
-			assert.equal(litFreeOut.messages[0].sections.preamble, "m1", "literal-free template does not falsely skip pass 1");
+			// Source absent on pass 1 (even if original text ends with model token) still expands, then settles on pass 2.
+			const litFreeAbsent = applySections([head("", { preamble: "Use m1" })], litFreeSpec, null, { vars: { model: "m1" } });
+			assert.equal(litFreeAbsent.messages[0].sections.preamble, "m1", "literal-free template does not falsely skip pass 1 when source is absent");
+			assert.equal(applySections(litFreeAbsent.messages, litFreeSpec, null, { vars: { model: "m1" } }).messages, undefined, "absent-source literal-free template settles on pass 2");
+
+			// Source present on pass 1, then removed: pass 2 preserves expanded content without dropping cwd.
+			const litFreePresent1 = applySections(
+				[head("", { preamble: "StockPreamble", cwd: "<cwd>\n/work/demo\n</cwd>" })],
+				litFreeSpec,
+				null,
+				{ vars: { model: "m1" } },
+			);
+			assert.equal(litFreePresent1.messages[0].sections.preamble, "/work/demo\nm1", "literal-free set expands source and scalar on pass 1");
+			assert.equal(litFreePresent1.messages[0].sections.cwd, undefined, "source cwd section removed on pass 1");
+			assert.equal(
+				applySections(litFreePresent1.messages, litFreeSpec, null, { vars: { model: "m1" } }).messages,
+				undefined,
+				"literal-free set preserves expanded source on pass 2",
+			);
+			// Dynamic scalar update (m1 -> m2) still updates rather than blindly skipping.
+			const litFreeUpdated = applySections(litFreePresent1.messages, litFreeSpec, null, { vars: { model: "m2" } });
+			assert.equal(litFreeUpdated.messages[0].sections.preamble, "m2", "scalar change is not masked by prior-expansion check");
+
+			// Pure single consumed-section placeholder {{section:cwd}} also preserves expanded value on pass 2.
+			const soloRefSpec = parseSections(JSON.stringify({ sections: { cwd: { op: "remove" }, preamble: { op: "set", text: "{{section:cwd}}" } } })).spec;
+			const solo1 = applySections([head("", { preamble: "Stock", cwd: "<cwd>\n/work/demo\n</cwd>" })], soloRefSpec);
+			assert.equal(solo1.messages[0].sections.preamble, "/work/demo");
+			assert.equal(applySections(solo1.messages, soloRefSpec).messages, undefined, "single consumed-section template stays idempotent on pass 2");
+
+			// Literal-free prepend & append: both present-then-removed and initially-absent cases.
+			for (const op of ["prepend", "append"]) {
+				const opSpec = parseSections(
+					JSON.stringify({
+						sections: {
+							cwd: { op: "remove" },
+							preamble: { op, text: "{{section:cwd}}\n{{model}}" },
+						},
+					}),
+				).spec;
+				const pres1 = applySections(
+					[head("", { preamble: "Original", cwd: "<cwd>\n/work/demo\n</cwd>" })],
+					opSpec,
+					null,
+					{ vars: { model: "m1" } },
+				);
+				assert.equal(
+					pres1.messages[0].sections.preamble,
+					op === "prepend" ? "/work/demo\nm1\n\nOriginal" : "Original\n\n/work/demo\nm1",
+					`literal-free ${op} expands on pass 1`,
+				);
+				assert.equal(
+					applySections(pres1.messages, opSpec, null, { vars: { model: "m1" } }).messages,
+					undefined,
+					`literal-free ${op} preserves expanded source on pass 2`,
+				);
+				const abs1 = applySections([head("", { preamble: "Original\nm100" })], opSpec, null, { vars: { model: "m1" } });
+				assert.equal(
+					abs1.messages[0].sections.preamble,
+					op === "prepend" ? "m1\n\nOriginal\nm100" : "Original\nm100\n\nm1",
+					`literal-free ${op} does not falsely skip when source is absent on pass 1`,
+				);
+				assert.equal(
+					applySections(abs1.messages, opSpec, null, { vars: { model: "m1" } }).messages,
+					undefined,
+					`literal-free ${op} settles on pass 2 when source was initially absent`,
+				);
+			}
+
+			// Multi-hole templates where an outer removed ref is absent on pass 1 stay idempotent (no data loss / duplication).
+			const mhLeadSpec = parseSections(JSON.stringify({ sections: { a: { op: "remove" }, b: { op: "remove" }, preamble: { op: "set", text: "{{section:a}}\n{{section:b}}\n{{model}}" } } })).spec;
+			const mhLead1 = applySections([head("", { preamble: "Stock", b: "<b>\nBBB\n</b>" })], mhLeadSpec, null, { vars: { model: "m1" } });
+			assert.equal(mhLead1.messages[0].sections.preamble, "BBB\nm1");
+			assert.equal(applySections(mhLead1.messages, mhLeadSpec, null, { vars: { model: "m1" } }).messages, undefined, "multi-hole leading absent ref preserves b on pass 2");
+
+			const mhTrailSpec = parseSections(JSON.stringify({ sections: { a: { op: "remove" }, b: { op: "remove" }, preamble: { op: "set", text: "{{model}}\n{{section:a}}\n{{section:b}}" } } })).spec;
+			const mhTrail1 = applySections([head("", { preamble: "Stock", a: "<a>\nAAA\n</a>" })], mhTrailSpec, null, { vars: { model: "m1" } });
+			assert.equal(mhTrail1.messages[0].sections.preamble, "m1\nAAA");
+			assert.equal(applySections(mhTrail1.messages, mhTrailSpec, null, { vars: { model: "m1" } }).messages, undefined, "multi-hole trailing absent ref preserves a on pass 2");
+
+			const mhPrepSpec = parseSections(JSON.stringify({ sections: { a: { op: "remove" }, b: { op: "remove" }, preamble: { op: "prepend", text: "{{section:a}}\n{{section:b}}\n{{model}}" } } })).spec;
+			const mhPrep1 = applySections([head("", { preamble: "Orig", b: "<b>\nBBB\n</b>" })], mhPrepSpec, null, { vars: { model: "m1" } });
+			assert.equal(mhPrep1.messages[0].sections.preamble, "BBB\nm1\n\nOrig");
+			assert.equal(applySections(mhPrep1.messages, mhPrepSpec, null, { vars: { model: "m1" } }).messages, undefined, "multi-hole prepend does not duplicate on pass 2");
+
+			// Sandwiched middle chunk with one outer hole absent on pass 1 preserves the other expanded side without false pass-1 skips.
+			const sandMidSpec = parseSections(JSON.stringify({ sections: { a: { op: "remove" }, b: { op: "remove" }, preamble: { op: "set", text: "{{section:a}}\nMID\n{{section:b}}" } } })).spec;
+			const sandLeft1 = applySections([head("", { preamble: "Stock", b: "<b>\nBBB\n</b>" })], sandMidSpec);
+			assert.equal(sandLeft1.messages[0].sections.preamble, "MID\nBBB");
+			assert.equal(applySections(sandLeft1.messages, sandMidSpec).messages, undefined, "sandwiched MID preserves b when a was absent");
+			const sandRight1 = applySections([head("", { preamble: "Stock", a: "<a>\nAAA\n</a>" })], sandMidSpec);
+			assert.equal(sandRight1.messages[0].sections.preamble, "AAA\nMID");
+			assert.equal(applySections(sandRight1.messages, sandMidSpec).messages, undefined, "sandwiched MID preserves a when b was absent");
+			assert.equal(applySections([head("", { preamble: "Stock MID text" })], sandMidSpec).messages[0].sections.preamble, "MID", "sandwiched MID does not falsely skip pass 1");
+
+			const sandScalarSpec = parseSections(JSON.stringify({ sections: { a: { op: "remove" }, b: { op: "remove" }, preamble: { op: "set", text: "{{section:a}}\n{{model}}\n{{section:b}}" } } })).spec;
+			const sandScalar1 = applySections([head("", { preamble: "Stock", b: "<b>\nBBB\n</b>" })], sandScalarSpec, null, { vars: { model: "m1" } });
+			assert.equal(sandScalar1.messages[0].sections.preamble, "m1\nBBB");
+			assert.equal(applySections(sandScalar1.messages, sandScalarSpec, null, { vars: { model: "m1" } }).messages, undefined, "sandwiched scalar preserves b when a was absent");
+			assert.equal(applySections([head("", { preamble: "Use m1" })], sandScalarSpec, null, { vars: { model: "m1" } }).messages[0].sections.preamble, "m1", "sandwiched scalar does not falsely skip pass 1");
+
+			// Scrub adversarial regressions (2A: word+ignoreCase, 2B: cross-hole ignoreCase, 2C: scrubbed retained section).
+			const s2aSec = parseSections(JSON.stringify({ sections: { cwd: { op: "remove" }, preamble: { op: "set", text: "{{section:cwd}}bar\n{{model}}" } } })).spec;
+			const s2aScrub = parseScrub(JSON.stringify({ scope: "system+user", rules: [{ match: "bar", action: "first", word: true }, { match: "deepseek", action: "replace", text: "ds", ignoreCase: true }] })).spec;
+			const s2a1 = scrubMessages(applySections([head("", { preamble: "Stock", cwd: "<cwd>\nx\n</cwd>" })], s2aSec, s2aScrub, { vars: { model: "DeepSeek" } }).messages, s2aScrub);
+			assert.equal(applySections(s2a1, s2aSec, s2aScrub, { vars: { model: "DeepSeek" } }).messages, undefined, "word + ignoreCase scrub stays idempotent on pass 2");
+
+			const s2bSec = parseSections(JSON.stringify({ sections: { cwd: { op: "remove" }, preamble: { op: "set", text: "{{section:cwd}}\n{{model}}" } } })).spec;
+			const s2bScrub = parseScrub(JSON.stringify({ scope: "system+user", rules: [{ match: "FOO\nBAR", action: "replace", text: "fb", ignoreCase: true }] })).spec;
+			const s2b1 = scrubMessages(applySections([head("", { preamble: "Stock", cwd: "<cwd>\n/work/foo\n</cwd>" })], s2bSec, s2bScrub, { vars: { model: "bar" } }).messages, s2bScrub);
+			assert.equal(applySections(s2b1, s2bSec, s2bScrub, { vars: { model: "bar" } }).messages, undefined, "cross-hole ignoreCase scrub stays idempotent on pass 2");
+
+			const s2cSec = parseSections(JSON.stringify({ sections: { a: { op: "remove" }, preamble: { op: "set", text: "{{section:a}}{{section:b}}" } } })).spec;
+			const s2cScrub = parseScrub(JSON.stringify({ scope: "system+user", rules: [{ match: "foo", action: "first", word: true }] })).spec;
+			const s2c1 = scrubMessages(applySections([head("", { preamble: "Stock", a: "<a>\nx\n</a>", b: "<b>\nfoo\n</b>" })], s2cSec, s2cScrub).messages, s2cScrub);
+			assert.equal(applySections(s2c1, s2cSec, s2cScrub).messages, undefined, "scrubbed retained section ref stays idempotent on pass 2");
+
+			const s2cIcScrub = parseScrub(JSON.stringify({ scope: "system+user", rules: [{ match: "foo", action: "replace", text: "bar", word: true, ignoreCase: true }] })).spec;
+			const s2cIc1 = scrubMessages(applySections([head("", { preamble: "Stock", a: "<a>\nx\n</a>", b: "<b>\nFOO\n</b>" })], s2cSec, s2cIcScrub).messages, s2cIcScrub);
+			assert.equal(applySections(s2cIc1, s2cSec, s2cIcScrub).messages, undefined, "ignoreCase-scrubbed retained section with unscrubbed target stays idempotent on pass 2");
+
+			// Linear O(N) startBoundary check for append on large repeating prefix body.
+			const appendLinSpec = parseSections(JSON.stringify({ sections: { a: { op: "remove" }, b: { op: "remove" }, preamble: { op: "append", text: "{{model}}\n{{section:a}}\nMID\n{{section:b}}\n{{provider}}" } } })).spec;
+			const repBody = "\n\nm1\n".repeat(5000) + "NO_MID_HERE";
+			const t0 = Date.now();
+			const repOut = applySections([head("", { preamble: repBody })], appendLinSpec, null, { vars: { model: "m1", provider: "p1" } });
+			assert.ok(Date.now() - t0 < 200, "append startBoundary runs in linear time without quadratic backtracking");
+			assert.ok(repOut.messages[0].sections.preamble.endsWith("m1\n\nMID\n\np1"), "append applies on large non-matching repeating body");
+		}
+
+		// End-to-end guard test: literal-free placeholder template + hoist + scrub (ignoreCase replace) + emitprompt.
+		{
+			const lfSecFile = join(tempDir, "litfree-sections.yml");
+			writeFileSync(
+				lfSecFile,
+				JSON.stringify({
+					sections: {
+						cwd: { op: "remove" },
+						preamble: { op: "set", text: "{{section:cwd}}\n{{model}}" },
+						workspace: { op: "set", text: "{{section:cwd}}\n{{model}}" },
+					},
+				}),
+			);
+			const lfScrubFile = join(tempDir, "litfree-scrub.yml");
+			writeFileSync(
+				lfScrubFile,
+				JSON.stringify({
+					scope: "system+user",
+					rules: [
+						{ match: "deepseek-flash", action: "replace", text: "ds-f", ignoreCase: true },
+						{ match: "demo", action: "first" },
+					],
+				}),
+			);
+			writeConfig([
+				{
+					provider: model.provider,
+					model: model.id,
+					sections: lfSecFile,
+					hoist: true,
+					scrub: lfScrubFile,
+					emitprompt: true,
+				},
+			]);
+			await command.handler("reset", { model, ui: ui() });
+			const lfIn = [
+				head("", { preamble: "StockPreamble", cwd: "<cwd>\n/work/demo\n</cwd>" }),
+				{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 },
+			];
+			const lf1 = guard({ type: "context_with_system", messages: lfIn }, { model, ui: ui() });
+			assert.ok(lf1?.messages, "literal-free sections + hoist + scrub + emitprompt delivers");
+			assert.ok(lf1.messages[0].sections.preamble.includes(`/work/d${ZW}emo\n${BJOIN}ds-f${FRAME_CLOSE}`), "preamble keeps expanded cwd + scrubbed model");
+			assert.ok(lf1.messages[0].sections.preamble.includes("Output format:"), "emitprompt delivered alongside literal-free preamble");
+			const lfHoisted = lf1.messages[1].content.map((b) => b.text ?? "").join("\n");
+			assert.ok(lfHoisted.includes(`/work/d${ZW}emo\n${BJOIN}ds-f${FRAME_CLOSE}`), "hoisted workspace keeps expanded cwd + scrubbed model");
+			assert.equal(
+				guard({ type: "context_with_system", messages: lf1.messages }, { model, ui: ui() }),
+				undefined,
+				"literal-free sections + hoist + scrub + emitprompt settles on pass 2 without losing expanded cwd",
+			);
 		}
 
 		// End-to-end guard test: before_agent_start supplies cwd + contextFiles; works with hoist + scrub.
