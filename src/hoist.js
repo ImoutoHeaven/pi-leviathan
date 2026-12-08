@@ -54,9 +54,12 @@ export function canHoist(messages, headIndex = 0, spec = {}) {
 export function splitHoistPrefix(message, spec = {}) {
 	if (!Array.isArray(message?.content) || message.content.length < 3) return null;
 	const rawOpen = `<${BLOCK_TAG}>`;
-	const rawClose = `</${BLOCK_TAG}>`;
+	const rawClose = `</${BLOCK_TAG}>\n\n`;
+	const legacyClose = `</${BLOCK_TAG}>`;
 	const openForms = spec.rewrite ? new Set([rawOpen, spec.rewrite(rawOpen)]) : new Set([rawOpen]);
-	const closeForms = spec.rewrite ? new Set([rawClose, spec.rewrite(rawClose)]) : new Set([rawClose]);
+	const closeForms = spec.rewrite
+		? new Set([rawClose, legacyClose, spec.rewrite(rawClose), spec.rewrite(legacyClose)])
+		: new Set([rawClose, legacyClose]);
 	const open = message.content[0];
 	if (open?.type !== "text" || !openForms.has(open.text)) return null;
 	const closeIndex = message.content.findIndex(
@@ -105,7 +108,7 @@ export function hoistSections(messages, spec = {}) {
 	const host = messages[target];
 	const written = hoisted.map((value) => (spec.rewrite ? spec.rewrite(value, host?.role) : value));
 	const parts = written.map((text) => ({ type: "text", text }));
-	const block = [{ type: "text", text: `<${BLOCK_TAG}>` }, ...parts, { type: "text", text: `</${BLOCK_TAG}>` }];
+	const block = [{ type: "text", text: `<${BLOCK_TAG}>` }, ...parts, { type: "text", text: `</${BLOCK_TAG}>\n\n` }];
 	const output = [nextHead];
 
 	for (const [index, message] of messages.slice(1).entries()) {

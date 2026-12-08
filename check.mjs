@@ -8788,10 +8788,22 @@ const hoistText = (messages) =>
 	assert.equal(first[0].content, "", "and its own text is untouched");
 	assert.equal(first.length, 2, "the block never becomes a message of its own");
 	assert.equal(first[1].content[0].text, `<${BLOCK_TAG}>`, "the block opens with its tag");
-	assert.equal(first[1].content.at(-2).text, `</${BLOCK_TAG}>`, "and closes with it");
+	assert.equal(first[1].content.at(-2).text, `</${BLOCK_TAG}>\n\n`, "and closes with a blank-line separator");
+	assert.equal(hoistText([first[1]]).includes(`</${BLOCK_TAG}>\n\none`), true, "closing tag never glues onto the user text when blocks are concatenated");
 	assert.deepEqual(first[1].content.slice(1, -2).map((part) => part.text), ["<cwd>\nC\n</cwd>", "<skills>\nS\n</skills>"], "each section keeps its own block, so no rule can match across a boundary");
 	assert.equal(first[1].content.at(-1).text, "one", "the turn's own text follows the block");
 	assert.equal(guardRun(first), undefined, "the projected request is a fixed point");
+
+	// Legacy already-hoisted transcripts without trailing newlines after `</system_context>` still
+	// recognize cleanly as a fixed point when re-projected.
+	const legacyFirst = [
+		first[0],
+		{
+			...first[1],
+			content: first[1].content.map((part, idx) => (idx === first[1].content.length - 2 ? { type: "text", text: `</${BLOCK_TAG}>` } : part)),
+		},
+	];
+	assert.equal(hoistSections(legacyFirst), undefined, "legacy closing block without trailing newlines stays a fixed point");
 
 	// Idempotence and prefix stability on the slot's own output.
 	assert.equal(hoistSections(first), undefined, "projecting a projection changes nothing");
