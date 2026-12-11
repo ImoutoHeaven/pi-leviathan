@@ -109,10 +109,11 @@ session  ->  first matching rule  ->  file default  ->  built-in record
 
 `persona` writes into the leading system message's `content`. `sections` then edits named
 `SystemMessage.sections` entries, and `hoist` moves every section except `preamble` into the first
-`user` or `custom` turn as one text block per section between two `<system_context>` blocks. The block
-never becomes a message of its own, so message indexes and `beat` markers stay the same with `hoist` on
-or off. With `turns` also on, `true` and `"before"` attach the block to the first seeded turn, and
-`"after"` skips it and attaches to the first real turn.
+`user`, `custom`, `compactionSummary`, or `branchSummary` turn (materializing summary turns into
+`custom` messages post-compaction/branch-summary) as one text block per section between two
+`<system_context>` blocks. The block never becomes a message of its own, so message indexes and `beat`
+markers stay the same with `hoist` on or off. With `turns` also on, `true` and `"before"` attach the
+block to the first seeded turn, and `"after"` skips it and attaches to the first real turn.
 
 All three are request-time. Nothing is written to the session, each request is rebuilt from the
 transcript, and a request whose system prompt another extension replaced with `forceSystemPrompt` is

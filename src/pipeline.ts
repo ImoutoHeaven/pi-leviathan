@@ -3,7 +3,7 @@ import { beatClear, beatHistory } from "./beat.js";
 import { buildDecision, syncForced } from "./decision.ts";
 import { emitHistory } from "./emit.js";
 import { forgeHistory } from "./forge.js";
-import { canHoist, hoistSections, splitHoistPrefix } from "./hoist.js";
+import { attachHoistPrefix, canHoist, hoistSections, isHoistHost, KEPT_SECTION, splitHoistPrefix } from "./hoist.js";
 import { scrubMessages, scrubText } from "./scrub.js";
 import { applySections } from "./sections.js";
 import {
@@ -30,6 +30,22 @@ function sameMessage(a: any, b: any) {
 
 function sameBlock(a: any[], b: any[]) {
 	return a.length === b.length && a.every((item, k) => sameMessage(item, b[k]));
+}
+
+function headHasAllHeld(headMsg: any, heldHoistPrefix: any[], scrubSpec: any) {
+	const headSections = headMsg?.sections;
+	if (!headSections || typeof headSections !== "object") return false;
+	const available = new Set<string>();
+	for (const [name, value] of Object.entries(headSections)) {
+		if (name === KEPT_SECTION || typeof value !== "string") continue;
+		available.add(value);
+		if (scrubSpec) available.add(scrubText(value, scrubSpec));
+	}
+	for (let i = 1; i < heldHoistPrefix.length - 1; i++) {
+		const text = heldHoistPrefix[i]?.text;
+		if (typeof text === "string" && !available.has(text)) return false;
+	}
+	return true;
 }
 
 function matchHeld(messages: any[], at: number, candidate: any[], spec: any) {
@@ -288,18 +304,25 @@ export function handleContextWithSystem(s: State, event: any, ctx: any) {
 					: `${basename(current.turnsPath ?? "")} is withheld (${missingHeld} is not active in this session)`,
 				"warning",
 			);
-			if (!forced && heldHoistPrefix && !canHoist(work, leadingSystem(work))) {
-				const target = work.findIndex((m) => m?.role === "user" || m?.role === "custom");
+			const head = leadingSystem(work);
+			if (
+				!forced &&
+				heldHoistPrefix &&
+				!(current.hoist !== false && canHoist(work, head) && headHasAllHeld(work[head], heldHoistPrefix, current.scrub))
+			) {
+				const target = work.findIndex(isHoistHost);
 				if (target >= 0) {
-					const host = work[target];
-					const existing = Array.isArray(host.content)
-						? host.content
-						: [{ type: "text", text: typeof host.content === "string" ? host.content : "" }];
 					work = work.slice();
-					work[target] = { ...host, content: [...heldHoistPrefix, ...existing] };
+					work[target] = attachHoistPrefix(
+						work[target],
+						heldHoistPrefix,
+						current.scrub ? { matchRewrite: (text: string) => scrubText(text, current.scrub) } : undefined,
+					);
 				}
 			}
 			heldBlock = null;
+			fabricatedAt = 0;
+			fabricatedSkip = 0;
 			withheld = true;
 		}
 	}
@@ -357,7 +380,7 @@ export function handleContextWithSystem(s: State, event: any, ctx: any) {
 	if (current.sections && !forced) {
 		const patched = applySections(next ?? marked, current.sections, current.scrub, {
 			checkHoisted: current.hoist !== false,
-			extraHoistPrefix: heldHoistPrefix,
+			extraHoistPrefix: withheld ? null : heldHoistPrefix,
 			guidanceBlock: current.text ? "" : block,
 			vars: {
 				cwd: s.options?.cwd,
@@ -411,23 +434,13 @@ export function handleContextWithSystem(s: State, event: any, ctx: any) {
 			const insertPos = reinsertAt < 0 ? out.length : reinsertAt;
 			out.splice(insertPos, 0, ...heldBlock);
 			const hoistSpec = { at: insertPos, skip: current.hoist === "after" ? heldBlock.length : 0 };
-			const headHasAllHeld = (() => {
-				if (!heldHoistPrefix || !current.hoist || forced || !canHoist(out, 0, hoistSpec)) return false;
-				const headSections = out[0]?.sections;
-				if (!headSections || typeof headSections !== "object") return false;
-				const available = new Set<string>();
-				for (const value of Object.values(headSections)) {
-					if (typeof value !== "string") continue;
-					available.add(value);
-					if (scrubSpec) available.add(scrubText(value, scrubSpec));
-				}
-				for (let i = 1; i < heldHoistPrefix.length - 1; i++) {
-					const text = heldHoistPrefix[i]?.text;
-					if (typeof text === "string" && !available.has(text)) return false;
-				}
-				return true;
-			})();
-			if (heldHoistPrefix && !headHasAllHeld) {
+			const headCoversHeld =
+				Boolean(heldHoistPrefix) &&
+				Boolean(current.hoist) &&
+				!forced &&
+				canHoist(out, 0, hoistSpec) &&
+				headHasAllHeld(out[0], heldHoistPrefix!, scrubSpec);
+			if (heldHoistPrefix && !headCoversHeld) {
 				out[insertPos] = { ...heldBlock[0], content: [...heldHoistPrefix, ...heldBlock[0].content] };
 			}
 			next = out;

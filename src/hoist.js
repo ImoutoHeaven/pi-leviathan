@@ -1,10 +1,35 @@
 export const KEPT_SECTION = "preamble";
 export const BLOCK_TAG = "system_context";
+export const COMPACTION_SUMMARY_PREFIX =
+	"The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
+export const COMPACTION_SUMMARY_SUFFIX = "\n</summary>";
+export const BRANCH_SUMMARY_PREFIX =
+	"The following is a summary of a branch that this conversation came back from:\n\n<summary>\n";
+export const BRANCH_SUMMARY_SUFFIX = "</summary>";
 
 const OPEN_TAG = `<${BLOCK_TAG}>`;
 const CLOSE_TAG = `</${BLOCK_TAG}>\n\n`;
 const LEGACY_CLOSE_TAG = `</${BLOCK_TAG}>`;
 const MERGE_ROLES = new Set(["user", "custom"]);
+export const SUMMARY_ROLES = new Set(["compactionSummary", "branchSummary"]);
+
+export function isHoistHost(message) {
+	return MERGE_ROLES.has(message?.role) || SUMMARY_ROLES.has(message?.role);
+}
+
+export function materializeSummaryHost(message) {
+	if (!SUMMARY_ROLES.has(message?.role)) return message;
+	const prefix = message.role === "compactionSummary" ? COMPACTION_SUMMARY_PREFIX : BRANCH_SUMMARY_PREFIX;
+	const suffix = message.role === "compactionSummary" ? COMPACTION_SUMMARY_SUFFIX : BRANCH_SUMMARY_SUFFIX;
+	const summary = typeof message.summary === "string" ? message.summary : "";
+	return {
+		role: "custom",
+		customType: message.role,
+		content: [{ type: "text", text: prefix + summary + suffix }],
+		display: false,
+		timestamp: message.timestamp ?? 0,
+	};
+}
 
 function contentText(content) {
 	if (typeof content === "string") return content;
@@ -51,7 +76,7 @@ export function canHoist(messages, headIndex = 0, spec = {}) {
 	);
 	if (!hasHoistable) return false;
 	const start = spec.at === undefined && spec.skip === undefined ? 0 : hoistStart(messages, spec);
-	return messages.some((message, index) => index >= start && MERGE_ROLES.has(message?.role));
+	return messages.some((message, index) => index >= start && isHoistHost(message));
 }
 
 function normalizeCloseBlock(closePart, matcher) {
@@ -87,6 +112,26 @@ export function splitHoistPrefix(message, spec = {}) {
 	};
 }
 
+export function attachHoistPrefix(message, prefix, spec = {}) {
+	if (!message || !Array.isArray(prefix) || prefix.length === 0) return message;
+	const target = SUMMARY_ROLES.has(message.role) ? materializeSummaryHost(message) : message;
+	const existing = Array.isArray(target.content)
+		? target.content
+		: [{ type: "text", text: contentText(target.content) }];
+	const matcher = spec?.matchRewrite ?? (spec?.rewrite ? (text) => spec.rewrite(text, target.role) : undefined);
+	const splitSpec = matcher ? { rewrite: matcher } : undefined;
+	const split = splitHoistPrefix(target, splitSpec);
+	const prefixSplit = split ? splitHoistPrefix({ content: prefix }, splitSpec) : null;
+	if (split && prefixSplit && prefixSplit.rest.length === 0) {
+		const close = normalizeCloseBlock(split.prefix.at(-1), matcher);
+		return {
+			...target,
+			content: [...split.prefix.slice(0, -1), ...prefixSplit.prefix.slice(1, -1), close, ...split.rest],
+		};
+	}
+	return { ...target, content: [...prefix, ...existing] };
+}
+
 export function hoistSections(messages, spec = {}) {
 	if (!Array.isArray(messages) || messages.length === 0) return undefined;
 	const head = messages[0];
@@ -108,7 +153,7 @@ export function hoistSections(messages, spec = {}) {
 	if (hoisted.length === 0) return undefined;
 
 	const start = hoistStart(messages, spec);
-	const target = messages.findIndex((message, index) => index >= start && MERGE_ROLES.has(message?.role));
+	const target = messages.findIndex((message, index) => index >= start && isHoistHost(message));
 	if (target < 0) return undefined;
 
 	const nextHead = { ...head };
@@ -117,9 +162,12 @@ export function hoistSections(messages, spec = {}) {
 
 	// Preserve one text block per section so scrub rules never match across section boundaries.
 	const host = messages[target];
-	const written = hoisted.map((value) => (spec.rewrite ? spec.rewrite(value, host?.role) : value));
+	const effectiveRole = SUMMARY_ROLES.has(host?.role) ? "custom" : host?.role;
+	const rewriteTag = (tag) => (spec.rewrite ? spec.rewrite(tag, effectiveRole) : tag);
+	const written = hoisted.map((value) => (spec.rewrite ? spec.rewrite(value, effectiveRole) : value));
 	const parts = written.map((text) => ({ type: "text", text }));
-	const block = [{ type: "text", text: OPEN_TAG }, ...parts, { type: "text", text: CLOSE_TAG }];
+	const block = [{ type: "text", text: rewriteTag(OPEN_TAG) }, ...parts, { type: "text", text: rewriteTag(CLOSE_TAG) }];
+	const matcher = spec.matchRewrite ?? (spec.rewrite ? (text) => spec.rewrite(text, effectiveRole) : undefined);
 	const output = [nextHead];
 
 	for (const [index, message] of messages.slice(1).entries()) {
@@ -129,15 +177,7 @@ export function hoistSections(messages, spec = {}) {
 			continue;
 		}
 		if (position === target) {
-			const existing = Array.isArray(message.content) ? message.content : [{ type: "text", text: contentText(message.content) }];
-			const matcher = spec.matchRewrite ?? (spec.rewrite ? (text) => spec.rewrite(text, message.role) : undefined);
-			const split = splitHoistPrefix(message, matcher ? { rewrite: matcher } : undefined);
-			if (split) {
-				const close = normalizeCloseBlock(split.prefix.at(-1), matcher);
-				output.push({ ...message, content: [...split.prefix.slice(0, -1), ...parts, close, ...split.rest] });
-			} else {
-				output.push({ ...message, content: [...block, ...existing] });
-			}
+			output.push(attachHoistPrefix(message, block, matcher ? { matchRewrite: matcher } : undefined));
 			continue;
 		}
 		output.push(message);
